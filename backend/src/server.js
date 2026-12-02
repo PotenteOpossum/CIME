@@ -18,6 +18,7 @@ import { recoverSimulation } from './services/simulationService.js';
 import { engineRoutes, initEnginePlatform } from './platform/engineRoutes.js';
 import { initSimplifiedCime } from './services/simplifiedCimeService.js';
 import { simplifiedAdminRoutes } from './routes/simplified.js';
+import { testLabAdminRoutes } from './routes/testLab.js';
 
 initDb();
 if (process.env.CIME_ENGINE === 'true') initEnginePlatform();
@@ -86,6 +87,7 @@ app.use('/api/surveys', surveyParticipantRoutes);
 app.use('/api/admin/introduction', introductionAdminRoutes);
 app.use('/api/introduction', introductionParticipantRoutes);
 app.use('/api/admin/simplified', simplifiedAdminRoutes);
+app.use('/api/admin/test-lab', testLabAdminRoutes);
 
 // Express 4 does not automatically forward rejected async handlers.
 app.use((error, req, res, next) => {

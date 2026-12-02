@@ -9,10 +9,21 @@
     "start": "node src/platform/server.js",
     "setup:admin": "node src/setupAdmin.js",
     "start:legacy": "node src/server.js",
-    "test": "node --test test/*.test.js",
-    "import:legacy": "node src/platform/importLegacy.js"
+    "test": "node --import ./test/setup/encryption.mjs --test test/*.test.js",
+    "import:legacy": "node src/platform/importLegacy.js",
+    "test:plaintext": "node --test test/*.test.js",
+    "check:sql": "node src/security/sqlScan.js",
+    "check:at-rest": "node src/security/atRestCheck.js",
+    "secure:read": "node src/security/readSecureCli.js",
+    "backup": "node src/security/backupCli.js create",
+    "backup:keygen": "node src/security/backupCli.js keygen",
+    "backup:verify": "node src/security/backupCli.js verify",
+    "backup:restore": "node src/security/backupCli.js restore",
+    "unlock": "node src/security/unlockCli.js",
+    "keys": "node src/security/keysCli.js"
   },
   "dependencies": {
+    "age-encryption": "0.3.1",
     "bcrypt": "^6.0.0",
     "better-sqlite3": "^11.8.1",
     "cors": "^2.8.5",
@@ -28,7 +39,9 @@
     "socket.io-client": "^4.8.4"
   },
   "devDependencies": {
-    "@electric-sql/pglite": "^0.5.8"
+    "@electric-sql/pglite": "^0.5.8",
+    "acorn": "8.14.0",
+    "acorn-walk": "8.3.4"
   },
   "engines": {
     "node": ">=22 <23"

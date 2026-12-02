@@ -6,6 +6,7 @@ import { apiRequest } from '../api/client.js';
 import { useAuth } from '../contexts/AuthContext.jsx';
 import cimeLogo from '../img/CIME_LOGO.png';
 import RecapModal from '../components/RecapModal.jsx';
+import { isTestLabTile } from '../testlab/tileMode.js';
 
 const SOCKET_URL = import.meta.env.VITE_SOCKET_URL || window.location.origin;
 
@@ -240,6 +241,12 @@ export default function DashboardPage() {
     }
     setModalData(null);
   };
+
+  // Test Lab tiles (development only) skip the introduction modal.
+  useEffect(() => {
+    if (modalData && isTestLabTile()) closeModal();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [modalData]);
 
   const finishing = useRef(false);
   const handleFinish = async () => {

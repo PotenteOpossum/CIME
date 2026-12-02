@@ -1,7 +1,11 @@
 // State belongs to this polling instance, not to a render captured by a timer.
 export function createQualityPolling({ request, statisticsUrl, onData, onError, onLoading,
-  schedule = setInterval, cancel = clearInterval }) {
+  schedule = setInterval, cancel = clearInterval, later = setTimeout, cancelLater = clearTimeout,
+  runningInterval = 4000 }) {
   let disposed = false;
+  // AI metrics run as server-side jobs; while one runs, results are fetched every few
+  // seconds until it finishes.
+  let followUp = null;
   let hasStats = false;
   let lastMessageCount = null;
   let pending = null;
@@ -30,6 +34,13 @@ export function createQualityPolling({ request, statisticsUrl, onData, onError, 
           lastMessageCount = count;
           onData(data);
           onError(data.analysisError || null);
+          if (followUp) cancelLater(followUp);
+          followUp = Object.values(data.analysisRunning || {}).some(Boolean)
+            ? later(() => {
+                followUp = null;
+                refresh(true);
+              }, runningInterval)
+            : null;
         }
       } catch (error) {
         if (!disposed) onError(error.message || 'Failed to fetch statistics');
@@ -47,6 +58,7 @@ export function createQualityPolling({ request, statisticsUrl, onData, onError, 
     dispose() {
       disposed = true;
       cancel(interval);
+      if (followUp) cancelLater(followUp);
       controller.abort();
     }
   };

@@ -10,6 +10,7 @@ import cimeLogo from '../img/CIME_LOGO.png';
 import SwipeVoteModal from '../components/SwipeVoteModal.jsx';
 import PollSummaryModal from '../components/PollSummaryModal.jsx';
 import RecapModal from '../components/RecapModal.jsx';
+import { isTestLabTile } from '../testlab/tileMode.js';
 
 const SOCKET_URL = import.meta.env.VITE_SOCKET_URL || window.location.origin;
 
@@ -27,6 +28,7 @@ export default function ChatPage() {
   const [messages, setMessages] = useState([]);
   const [polls, setPolls] = useState([]);
   const [activeSwipePoll, setActiveSwipePoll] = useState(null);
+  const testLabTile = isTestLabTile();
   const [rankingState, setRankingState] = useState({});
   const [exitModalOpen, setExitModalOpen] = useState(false);
   const [tempSelections, setTempSelections] = useState({});
@@ -294,7 +296,9 @@ export default function ChatPage() {
   useEffect(() => {
     if (!activeSwipePoll) return;
     const latestPoll = polls.find((poll) => poll.id === activeSwipePoll.id);
-    if (!latestPoll || pollIsClosed(latestPoll)) {
+    // In Test Lab tiles the vote may arrive from the simulation instead of a
+    // swipe in this window, so close the card once the participant has voted.
+    if (!latestPoll || pollIsClosed(latestPoll) || (testLabTile && latestPoll.has_voted)) {
       setActiveSwipePoll(null);
       return;
     }
@@ -378,6 +382,19 @@ export default function ChatPage() {
     const current = room ? { ...fallbackRoom, ...room } : fallbackRoom;
     return current && runStopped ? { ...current, is_active: false, collection_complete: false } : current;
   }, [availableRooms, numericRoomId, room, runStopped]);
+
+  // Test Lab tiles (development only) close result pop-ups by themselves so the
+  // grid keeps showing the chat. The final report stays open.
+  useEffect(() => {
+    if (!testLabTile || !pollSummaryData) return undefined;
+    const timer = setTimeout(() => setPollSummaryData(null), 4000);
+    return () => clearTimeout(timer);
+  }, [testLabTile, pollSummaryData]);
+  useEffect(() => {
+    if (!testLabTile || !showRecapModal || displayedRoom?.room_type !== 'group') return undefined;
+    const timer = setTimeout(() => setShowRecapModal(false), 6000);
+    return () => clearTimeout(timer);
+  }, [testLabTile, showRecapModal, displayedRoom?.room_type]);
 
   useEffect(() => {
     displayedRoomRef.current = displayedRoom;

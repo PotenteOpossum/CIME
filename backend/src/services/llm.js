@@ -40,7 +40,9 @@ export function createLoggedLlmClient(provider) {
     completions: {
       async create(params) {
         throwIfWorkCancelled();
-        const { metadata, ...openaiParams } = params;
+        // `timeout` is a client request option, not an API parameter: OpenAI
+        // rejects it in the request body with "Unknown parameter: 'timeout'".
+        const { metadata, timeout, ...openaiParams } = params;
         
         try {
           const caller = metadata?.caller || 'unknown';
@@ -50,7 +52,7 @@ export function createLoggedLlmClient(provider) {
         }
 
         const sessionUsage = usageDetails({}, metadata);
-        const response = await withModelBudget(() => provider.chat.completions.create(normalizeChatCompletionParams(openaiParams), { signal: getWorkContext()?.signal }));
+        const response = await withModelBudget(() => provider.chat.completions.create(normalizeChatCompletionParams(openaiParams), { signal: getWorkContext()?.signal, ...(timeout ? { timeout } : {}) }));
         
         try {
           let prompt = '';

@@ -1,3 +1,4 @@
+import { ensureOtherOption } from '../services/encryptedQueries.js';
 import { createRouter } from '../middleware/router.js';
 import { db } from '../config/db.js';
 import { authMiddleware } from '../middleware/auth.js';
@@ -112,13 +113,7 @@ export function getPollsForRoom(roomId, userId) {
     // well as at poll creation so polls created by an older build are repaired
     // without changing their existing option IDs or votes.
     if (isContinuous && !options.some((option) => String(option.option_text).trim().toLowerCase() === 'other')) {
-      db.prepare(`
-        INSERT INTO poll_options (poll_id, option_text)
-        SELECT ?, 'Other'
-        WHERE NOT EXISTS (
-          SELECT 1 FROM poll_options WHERE poll_id = ? AND LOWER(TRIM(option_text)) = 'other'
-        )
-      `).run(poll.id, poll.id);
+      ensureOtherOption(poll.id);
       options = db
         .prepare('SELECT id, option_text FROM poll_options WHERE poll_id = ? ORDER BY id ASC')
         .all(poll.id);
@@ -893,11 +888,7 @@ router.post('/polls/:pollId/vote', async (req, res) => {
     }
 
     if (validatedCustomOptionText) {
-      let otherOption = db.prepare("SELECT id FROM poll_options WHERE poll_id = ? AND LOWER(option_text) = 'other'").get(pollId);
-      if (!otherOption) {
-        const resOpt = db.prepare("INSERT INTO poll_options (poll_id, option_text) VALUES (?, 'Other')").run(pollId);
-        otherOption = { id: Number(resOpt.lastInsertRowid) };
-      }
+      const otherOption = { id: ensureOtherOption(pollId) };
       db.prepare("DELETE FROM poll_votes WHERE poll_id = ? AND user_id = ?").run(pollId, req.user.id);
       db.prepare(`
         INSERT INTO poll_votes (poll_id, option_id, user_id, created_at, rank, custom_option_text)

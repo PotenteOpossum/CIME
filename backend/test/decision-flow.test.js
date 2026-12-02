@@ -270,10 +270,9 @@ test("all topics finish their voting chain despite the group deadline, then conv
   );
   flow.refreshConvergenceSummaries();
   const card = db
-    .prepare(
-      "SELECT text FROM messages WHERE room_id = ? AND text LIKE '[ConvergenceSummary=%'",
-    )
-    .get(convergence.id);
+    .prepare("SELECT text FROM messages WHERE room_id = ? ORDER BY id")
+    .all(convergence.id)
+    .find((message) => message.text.startsWith("[ConvergenceSummary="));
   const repaired = JSON.parse(
     card.text.slice("[ConvergenceSummary=".length, -1),
   );

@@ -26,7 +26,11 @@ jobs:
             frontend/package-lock.json
             admin-frontend/package-lock.json
       - run: npm run install:all
+      # Static check: no SQL computes on encrypted columns.
+      - run: npm --prefix backend run check:sql
+      # Encryption required (default) and plain development mode.
       - run: npm test
+      - run: npm --prefix backend run test:plaintext
       - run: npm test
         env:
           TEST_DATABASE_URL: postgres://postgres:test-password@localhost:5432/cime_test

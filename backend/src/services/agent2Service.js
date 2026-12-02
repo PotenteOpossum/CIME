@@ -1,3 +1,4 @@
+import { isOtherLabel, optionLabel, otherWriteInTallies, sqlTrim } from './encryptedQueries.js';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -1011,9 +1012,7 @@ function getDecisivePollVoteTotals(pollId, pollType) {
     for (const r of db.prepare(
       "SELECT po.option_text t, COUNT(DISTINCT sv.user_id) v FROM poll_options po LEFT JOIN swipe_votes sv ON sv.option_id = po.id AND sv.swipe_direction = 'right' LEFT JOIN users u ON u.id = sv.user_id AND u.is_admin = 0 WHERE po.poll_id = ? GROUP BY po.id"
     ).all(pollId)) add(r.t, r.v);
-    for (const r of db.prepare(
-      "SELECT TRIM(pv.custom_option_text) t, COUNT(DISTINCT pv.user_id) v FROM poll_votes pv JOIN poll_options po ON po.id = pv.option_id AND po.poll_id = ? JOIN users u ON u.id = pv.user_id AND u.is_admin = 0 WHERE pv.poll_id = ? AND LOWER(TRIM(po.option_text)) = 'other' AND TRIM(COALESCE(pv.custom_option_text,'')) != '' GROUP BY LOWER(TRIM(pv.custom_option_text))"
-    ).all(pollId, pollId)) add(r.t, r.v);
+    for (const r of otherWriteInTallies(pollId, { key: (text) => optionLabel(text) })) add(r.option_text, r.votes);
   } else if (pollType === 'ranking') {
     const nOpts = db.prepare('SELECT COUNT(*) c FROM poll_options WHERE poll_id = ?').get(pollId)?.c || 1;
     for (const r of db.prepare(
@@ -1021,9 +1020,17 @@ function getDecisivePollVoteTotals(pollId, pollType) {
     ).all(nOpts, pollId)) add(r.t, r.v);
   } else {
     // continuous / plurality
+    // Each vote counts under its option label, or under its write-in text when cast for
+    // "Other" with a write-in; distinct participants per label.
+    const voters = new Map();
     for (const r of db.prepare(
-      "SELECT CASE WHEN LOWER(TRIM(po.option_text)) = 'other' AND TRIM(COALESCE(pv.custom_option_text,'')) != '' THEN TRIM(pv.custom_option_text) ELSE po.option_text END t, COUNT(DISTINCT pv.user_id) v FROM poll_votes pv JOIN poll_options po ON po.id = pv.option_id AND po.poll_id = ? JOIN users u ON u.id = pv.user_id AND u.is_admin = 0 WHERE pv.poll_id = ? GROUP BY t"
-    ).all(pollId, pollId)) add(r.t, r.v);
+      "SELECT pv.user_id, po.option_text, pv.custom_option_text FROM poll_votes pv JOIN poll_options po ON po.id = pv.option_id AND po.poll_id = ? JOIN users u ON u.id = pv.user_id AND u.is_admin = 0 WHERE pv.poll_id = ?"
+    ).all(pollId, pollId)) {
+      const label = isOtherLabel(r.option_text) && sqlTrim(r.custom_option_text) !== '' ? sqlTrim(r.custom_option_text) : r.option_text;
+      if (!voters.has(label)) voters.set(label, new Set());
+      voters.get(label).add(r.user_id);
+    }
+    for (const [label, users] of voters) add(label, users.size);
   }
   return totals;
 }

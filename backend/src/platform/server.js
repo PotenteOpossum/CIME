@@ -14,11 +14,15 @@ import { accountRoutes } from "./accounts.js";
 import { accountMailConfigured } from "./mail.js";
 import { platformRoutes } from "./routes.js";
 import { engineSecret, fail, now } from "./security.js";
+import { setUpPlatformEncryption } from "../security/platformEncryption.js";
+import { keyProviderName } from "../security/keyProvider.js";
+import { lockedServer, waitForUnlock } from "../security/unlock.js";
 
 export async function createPlatform({
   dataDir = path.resolve(process.env.CIME_DATA_DIR || "data"),
   publicUrl = process.env.PUBLIC_APP_URL || "http://localhost:5173",
   store: providedStore,
+  unlocked = null,
 } = {}) {
   publicUrl = publicUrl.replace(/\/$/, "");
   if (process.env.NODE_ENV === "production") {
@@ -32,7 +36,14 @@ export async function createPlatform({
       );
   }
   const store = providedStore || (await openStore({ dataDir }));
-  const manager = new WorkerManager(store, dataDir);
+  let keys;
+  try {
+    keys = await setUpPlatformEncryption(store, unlocked);
+  } catch (error) {
+    if (!providedStore) await store.close();
+    throw error;
+  }
+  const manager = new WorkerManager(store, dataDir, keys);
   const app = express();
   app.disable("x-powered-by");
   app.set("trust proxy", Number(process.env.TRUST_PROXY_HOPS || 0));
@@ -208,6 +219,13 @@ export async function createPlatform({
   });
 
   await manager.recover();
+  // In the background: requests are served meanwhile, runs are encrypted one by one.
+  manager
+    .encryptStoredRuns()
+    .then(({ encrypted, failed }) => {
+      if (encrypted || failed) console.log(`Encrypted ${encrypted} stored run(s) at rest${failed ? `; ${failed} failed, retried at the next start` : ""}.`);
+    })
+    .catch((error) => console.error("Encrypting stored runs failed:", error.message));
   const sweep = setInterval(async () => {
     for (const worker of manager.workers.values()) {
       if (!["active", "starting"].includes(worker.run.status)) continue;
@@ -246,8 +264,27 @@ export async function createPlatform({
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const platform = await createPlatform();
-  platform.server.listen(env.port, process.env.HOST || "127.0.0.1", () =>
+  const port = env.port;
+  const host = process.env.HOST || "127.0.0.1";
+  let platform;
+  if (keyProviderName() === "unlock") {
+    // Locked start: no key in memory until the operator runs npm run unlock.
+    const dataDir = path.resolve(process.env.CIME_DATA_DIR || "data");
+    const store = await openStore({ dataDir });
+    const locked = lockedServer();
+    await new Promise((resolve) => locked.listen(port, host, resolve));
+    platform = await waitForUnlock({
+      store,
+      dataDir,
+      start: async (unlocked) => {
+        const created = await createPlatform({ dataDir, store, unlocked });
+        await new Promise((resolve) => locked.close(resolve));
+        locked.closeAllConnections?.();
+        return created;
+      },
+    });
+  } else platform = await createPlatform();
+  platform.server.listen(port, host, () =>
     console.log(
       `CIME platform listening on port ${platform.server.address().port}`,
     ),

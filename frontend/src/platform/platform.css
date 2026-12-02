@@ -738,3 +738,14 @@
   max-width: 55%;
   text-align: right;
 }
+.platform .setup-link-button {
+  margin-top: 8px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  text-decoration: underline;
+  font: inherit;
+  font-size: 0.9em;
+  cursor: pointer;
+}

@@ -12,6 +12,9 @@ import LiveRoomMonitoring from "./LiveRoomMonitoring.jsx";
 import TopicDescriptionEditor from '../components/TopicDescriptionEditor.jsx';
 import RecapModal from "../components/RecapModal.jsx";
 import logo from "../img/CIME_LOGO.png";
+import { defaultFinalAnswers } from "../../../shared/discussionSchema.mjs";
+
+const DEFAULT_FINAL_ANSWERS = defaultFinalAnswers();
 import "./platform.css";
 
 const iconPaths = {
@@ -1023,15 +1026,19 @@ export function RunPage() {
           <section className="setup-final-options">
             <h3>Final voting options</h3>
             <p>
-              The choices for the final vote on your main question. Leave blank
-              to use the defaults.
+              The choices for the final vote on your main question. Leave all
+              fields blank to use the defaults shown in grey.
             </p>
             <div className="setup-options-grid">
               {Array.from({ length: 6 }, (_, index) => (
                 <input
                   key={index}
                   aria-label={`Final voting option ${index + 1}`}
-                  placeholder={`Option ${index + 1}`}
+                  placeholder={
+                    (config.generalQuestionAnswers || []).some((value) => value.trim())
+                      ? `Option ${index + 1}`
+                      : DEFAULT_FINAL_ANSWERS[index] || `Option ${index + 1}`
+                  }
                   value={config.generalQuestionAnswers?.[index] || ""}
                   onChange={(event) => {
                     const options = [...(config.generalQuestionAnswers || [])];
@@ -1042,6 +1049,15 @@ export function RunPage() {
                 />
               ))}
             </div>
+            {!(config.generalQuestionAnswers || []).some((value) => value.trim()) && (
+              <button
+                type="button"
+                className="setup-link-button"
+                onClick={() => patch("generalQuestionAnswers", DEFAULT_FINAL_ANSWERS)}
+              >
+                Edit the default options
+              </button>
+            )}
           </section>
           <div className="setup-save-row">
             <p>Review your setup, then save before inviting participants.</p>

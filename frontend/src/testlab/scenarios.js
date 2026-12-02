@@ -137,4 +137,30 @@ export const FAST_FULL_SETTINGS = {
   live_voting_duration_minutes: 2,
   minimum_live_voting_duration_minutes: 1,
   convergence_summary_minutes: 1,
+  kick_out_no_voters: 1,
+};
+
+// Default personas for simulated participants. They are editable in the Test
+// Lab; participants beyond the list reuse them in order.
+export const PERSONAS = {
+  heimplatz: [
+    "Cyclist in her 30s who lives nearby. Strongly supports the renovation and wants more trees and safe bike lanes.",
+    "Owns a small shop near the square and depends on deliveries and customers who drive. Sceptical about cutting traffic and parking.",
+    "Retired teacher who often visits the Kunsthaus. Wants quiet seating and shade, worried about noise from bars.",
+    "Student who rarely goes there. Undecided, asks practical questions about cost and time.",
+    "Wheelchair user. Supports a greener square only if access and tram stops stay easy to reach.",
+    "Parent of two small children. Wants a safe, car-free square with space to play.",
+    "Taxpayer worried about costs who thinks the city spends too much on prestige projects. Mostly against.",
+    "Works at the Schauspielhaus. Wants cultural events and evening life on the square.",
+  ],
+  transit: [
+    "Low-income worker who commutes by tram every day. Strongly in favour, cost matters a lot to them.",
+    "Car driver from the suburbs who works in Zurich. Feels left out if only city residents benefit.",
+    "Fiscal conservative worried about the city budget and higher taxes. Against.",
+    "Climate activist student. Supports it as a way to cut car use, wants it for everyone.",
+    "Retired person who already has a discounted pass. Undecided, worried about crowded trams.",
+    "Small business owner who fears higher parking fees will hurt customers.",
+    "Parent of teenagers. Likes cheaper tickets for young people but unsure about the full scheme.",
+    "Urban planner. Supports it in stages, cares about peak-hour capacity.",
+  ],
 };

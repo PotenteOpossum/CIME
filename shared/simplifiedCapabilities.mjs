@@ -29,6 +29,8 @@ export function simplifiedAdminRequestAllowed(method, path) {
       "/admin/decision-process/generate-questions",
       "/admin/decision-process/generate-description",
       "/admin/simplified/skip",
+      "/admin/test-lab/reply",
+      "/admin/test-lab/vote",
     ].includes(route);
   return false;
 }

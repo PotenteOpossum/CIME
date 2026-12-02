@@ -71,7 +71,7 @@ export default function QualityTab({ token }) {
   const pollingRef = useRef(null);
   const fetchStats = (force = false) => pollingRef.current?.refresh(force);
   const computeMetric = async (name) => {
-    if (computing) return;
+    if (computing || Object.values(stats?.analysisRunning || {}).some(Boolean)) return;
     const count = stats?.analysisCounts?.[name] ?? (name === 'options' ? stats?.summary?.totalSuggestions : stats?.summary?.totalMessages);
     if (count === 0) {
       setComputeNotice(name === 'options' ? 'No participant-submitted voting options are available to analyze in this selection.' : 'No participant messages are available in group or convergence rooms for this selection. Bot messages and personal interviews are excluded from these discussion-quality metrics.');
@@ -79,9 +79,12 @@ export default function QualityTab({ token }) {
     }
     setComputeNotice(null);
     setComputing(name);
+    // The server starts a background job and answers at once; the button stays busy
+    // while stats.analysisRunning reports the job.
     try { await pollingRef.current?.refresh(true, name); }
     finally { setComputing(null); }
   };
+  const runningAnalysis = computing || Object.entries(stats?.analysisRunning || {}).find(([, running]) => running)?.[0] || null;
 
   const downloadComputedRunData = async () => {
     setDownloading(true);
@@ -616,7 +619,7 @@ export default function QualityTab({ token }) {
         {children && <div className="mt-3">{children}</div>}
       </>}
       {analysis && <div className="mt-4 flex flex-col items-start gap-1">
-        <button disabled={!!computing || loading} onClick={() => computeMetric(analysis)} className="quality-action quality-action-primary">{computing === analysis ? "Computing…" : `Compute ${title}`}</button>
+        <button disabled={!!runningAnalysis || loading} onClick={() => computeMetric(analysis)} className="quality-action quality-action-primary">{runningAnalysis === analysis ? "Computing…" : `Compute ${title}`}</button>
         {stats?.analysisStatus?.[analysis] && <span className="text-xs text-slate-500">Saved results are reused.</span>}
       </div>}
     </div>
@@ -1873,7 +1876,7 @@ export default function QualityTab({ token }) {
           )}
           <button
             onClick={() => fetchStats(true)}
-            disabled={loading || !!computing}
+            disabled={loading || !!runningAnalysis}
             className="quality-action quality-action-primary"
           >
             <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth="2.5" stroke="currentColor" className="h-4 w-4">

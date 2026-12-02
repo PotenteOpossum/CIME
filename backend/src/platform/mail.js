@@ -1,6 +1,6 @@
 import nodemailer from "nodemailer";
-import fs from "node:fs/promises";
 import path from "node:path";
+import { appendSecureLine, readSecureLines } from "../security/secureFiles.js";
 
 export function useMailOutbox() {
   return process.env.CIME_MAIL_MODE === "outbox";
@@ -28,14 +28,18 @@ export async function sendAccountMail(email, purpose, url, dataDir) {
   }
   if (process.env.NODE_ENV === "production" && !useMailOutbox())
     throw new Error("Production requires SMTP_URL or CIME_MAIL_MODE=outbox");
-  await fs.mkdir(path.join(dataDir, "mail"), { recursive: true, mode: 0o700 });
-  await fs.appendFile(
-    path.join(dataDir, "mail", "outbox.jsonl"),
-    `${JSON.stringify({ email, purpose, url })}\n`,
-    { mode: 0o600 },
-  );
+  // Links carry account tokens and the recipient address: one encrypted record per line.
+  appendSecureLine(outboxPath(dataDir), JSON.stringify({ email, purpose, url, created_at: new Date().toISOString() }));
   // Production links stay in the private server outbox, never in API responses.
   return process.env.NODE_ENV === "production"
     ? {}
     : { developmentActionUrl: url };
+}
+
+export function outboxPath(dataDir) {
+  return path.join(dataDir, "mail", "outbox.jsonl");
+}
+
+export function readOutbox(dataDir) {
+  return readSecureLines(outboxPath(dataDir)).map((line) => JSON.parse(line));
 }

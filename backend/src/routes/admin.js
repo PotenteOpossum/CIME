@@ -1,3 +1,4 @@
+import { ENGINE_REGISTRY } from '../security/sqlPolicy.js';
 import { createRouter } from "../middleware/router.js";
 import bcrypt from "bcrypt";
 import {
@@ -2320,6 +2321,9 @@ router.get("/db/tables/:tableName", (req, res) => {
       (req.query.sortOrder || "ASC").toUpperCase() === "DESC" ? "DESC" : "ASC";
     let orderByClause = "";
     if (sortBy && columns.some((c) => c.name === sortBy)) {
+      // Encrypted columns hold ciphertext, so SQL cannot sort them meaningfully.
+      if (ENGINE_REGISTRY.kindOf(sortBy))
+        return res.status(400).json({ error: `Sorting by the encrypted column ${sortBy} is not supported` });
       orderByClause = `ORDER BY ${sortBy} ${sortOrder}`;
     }
 
@@ -3310,23 +3314,14 @@ function calculateOpinionMixingStats(scopePolls, votesByPoll, optionsByPoll) {
   };
 }
 
-router.get(
-  "/decision-process/statistics",
-  withRequestWork(async (req, res) => {
-    try {
-      const requestedAnalysis = req.query.compute || "";
-      if (
-        requestedAnalysis &&
-        !["deliberative", "options", "proactiveness"].includes(
-          requestedAnalysis,
-        )
-      )
-        return res.status(400).json({ error: "Unknown quality analysis" });
-      if (requestedAnalysis && !client)
-        return res.status(400).json({
-          error:
-            "AI analysis is unavailable: configure a model API key before computing these metrics.",
-        });
+// Quality statistics. Structural metrics are computed on every request. AI metrics
+// (deliberative quality, option classification, proactiveness) can take many minutes for
+// a full run, longer than any HTTP request may stay open, so "compute" starts a
+// background job and returns at once; the page polls until analysisRunning is false.
+// Results are cached per message, so an interrupted job resumes where it stopped.
+async function buildQualityStatistics(query) {
+  const req = { query };
+  const requestedAnalysis = query.compute || "";
       let optionsComplete = true;
       let proactivenessComplete = true;
       // ── Query params for filtering ──
@@ -5371,6 +5366,63 @@ router.get(
         statistics.summary.constructiveProposal = null;
       }
       if (!proactivenessComplete) statistics.summary.proactiveness = null;
+      return statistics;
+}
+
+const qualityJobs = new Map(); // analysis -> { running, error, startedAt, finishedAt }
+
+function startQualityJob(analysis, filters) {
+  const current = qualityJobs.get(analysis);
+  if (current?.running) return current;
+  const job = { running: true, error: null, startedAt: new Date().toISOString(), finishedAt: null };
+  qualityJobs.set(analysis, job);
+  const controller = new AbortController();
+  runWithWorkContext({ signal: controller.signal, workType: "quality" }, () =>
+    buildQualityStatistics({ ...filters, compute: analysis }),
+  )
+    .then((statistics) => {
+      job.error = statistics.analysisError || null;
+    })
+    .catch((error) => {
+      job.error = error.message || "AI analysis failed";
+      console.error(`Quality analysis "${analysis}" failed:`, error.message);
+    })
+    .finally(() => {
+      job.running = false;
+      job.finishedAt = new Date().toISOString();
+    });
+  return job;
+}
+
+router.get(
+  "/decision-process/statistics",
+  withRequestWork(async (req, res) => {
+    try {
+      const requestedAnalysis = req.query.compute || "";
+      if (
+        requestedAnalysis &&
+        !["deliberative", "options", "proactiveness"].includes(
+          requestedAnalysis,
+        )
+      )
+        return res.status(400).json({ error: "Unknown quality analysis" });
+      if (requestedAnalysis && !client)
+        return res.status(400).json({
+          error:
+            "AI analysis is unavailable: configure a model API key before computing these metrics.",
+        });
+      const filters = {};
+      for (const key of ["topic", "room_type"]) if (req.query[key]) filters[key] = req.query[key];
+      if (requestedAnalysis) startQualityJob(requestedAnalysis, filters);
+      const statistics = await buildQualityStatistics(filters);
+      statistics.analysisRunning = {};
+      const errors = [];
+      for (const analysis of ["deliberative", "options", "proactiveness"]) {
+        const job = qualityJobs.get(analysis);
+        statistics.analysisRunning[analysis] = Boolean(job?.running);
+        if (job && !job.running && job.error) errors.push(job.error);
+      }
+      statistics.analysisError = errors[0] || null;
       return res.json(statistics);
     } catch (error) {
       if (error.name === "AbortError") return;
@@ -5378,6 +5430,7 @@ router.get(
     }
   }, "quality"),
 );
+
 
 router.get("/decision-process/recap-details", async (_req, res) => {
   try {

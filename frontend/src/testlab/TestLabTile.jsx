@@ -12,6 +12,7 @@ export default function TestLabTile() {
       const session = JSON.parse(decodeURIComponent(escape(atob(raw))));
       if (!session?.runId || !session?.token) throw new Error("Missing session");
       saveParticipant(session);
+      sessionStorage.setItem("cime_test_lab_tile", "1");
       window.location.replace(platformPath(`/participate/${session.runId}/#/dashboard`));
     } catch {
       setError("This tile has no participant session. Create a test in the Test Lab.");

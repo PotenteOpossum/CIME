@@ -278,7 +278,7 @@ export function resolveSimplifiedFinalVote(pollId, roomId, now = Date.now()) {
   if (new Date(poll.expires_at).getTime() > now && voters < eligible) return;
   const counts = db
     .prepare(
-      "SELECT o.id, o.option_text, COUNT(v.user_id) AS votes FROM poll_options o LEFT JOIN poll_votes v ON v.option_id = o.id AND v.poll_id = o.poll_id WHERE o.poll_id = ? GROUP BY o.id, o.option_text ORDER BY o.id",
+      "SELECT o.id, o.option_text, COUNT(v.user_id) AS votes FROM poll_options o LEFT JOIN poll_votes v ON v.option_id = o.id AND v.poll_id = o.poll_id WHERE o.poll_id = ? GROUP BY o.id ORDER BY o.id",
     )
     .all(pollId);
   const topVotes = Math.max(0, ...counts.map((item) => item.votes));

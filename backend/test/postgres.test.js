@@ -24,7 +24,7 @@ test(
       db.close();
       await fs.rm(directory, { recursive: true, force: true });
     });
-    assert.equal(db.constructor.name, "PostgresDatabase");
+    assert.equal(db.storageBackend, "PostgresDatabase");
     initDb();
     initDb(); // Idempotent schema migrations and model defaults.
     const { initEnginePlatform } =

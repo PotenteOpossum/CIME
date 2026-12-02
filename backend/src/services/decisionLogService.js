@@ -1,6 +1,8 @@
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { readSecureFile, writeSecureFile, isEncryptedFile } from '../security/secureFiles.js';
+import { encryptionEnabled } from '../security/keyring.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -9,62 +11,57 @@ const __dirname = path.dirname(__filename);
 const logsDir = process.env.CIME_LOG_DIR || path.join(__dirname, '../../logs');
 const logPath = path.join(logsDir, 'current_decision_log.json');
 
-function ensureLogDir() {
-  if (!fs.existsSync(logsDir)) {
-    fs.mkdirSync(logsDir, { recursive: true });
+// The log records agent decisions about participant content, so it is encrypted at rest
+// with this run's data key (secureFiles). A log left in plain text by an older version is
+// re-encrypted the first time it is read in encrypted mode.
+function loadLog() {
+  if (!fs.existsSync(logPath)) return null;
+  const bytes = fs.readFileSync(logPath);
+  if (!isEncryptedFile(bytes) && encryptionEnabled()) {
+    const text = bytes.toString('utf-8');
+    writeSecureFile(logPath, text);
+    return JSON.parse(text);
   }
+  return JSON.parse(readSecureFile(logPath).toString('utf-8'));
+}
+
+function saveLog(logData) {
+  writeSecureFile(logPath, JSON.stringify(logData, null, 2));
 }
 
 export function initializeLog(settings, globalQuestion, decisionContext) {
-  ensureLogDir();
-  const initialLog = {
+  saveLog({
     started_at: new Date().toISOString(),
     global_question: globalQuestion,
     decision_context: decisionContext,
     initial_settings: settings,
     setting_updates: [],
     agent_events: []
-  };
-  fs.writeFileSync(logPath, JSON.stringify(initialLog, null, 2), 'utf-8');
+  });
+}
+
+function append(listName, entry, label) {
+  try {
+    const logData = loadLog();
+    if (!logData) return;
+    logData[listName].push(entry);
+    saveLog(logData);
+  } catch (e) {
+    console.error(`Failed to append ${label} to decision log:`, e.message);
+  }
 }
 
 export function appendSettingUpdate(settings) {
-  ensureLogDir();
-  if (!fs.existsSync(logPath)) return;
-  try {
-    const logData = JSON.parse(fs.readFileSync(logPath, 'utf-8'));
-    logData.setting_updates.push({
-      updated_at: new Date().toISOString(),
-      settings
-    });
-    fs.writeFileSync(logPath, JSON.stringify(logData, null, 2), 'utf-8');
-  } catch (e) {
-    console.error('Failed to append setting update to decision log:', e.message);
-  }
+  append('setting_updates', { updated_at: new Date().toISOString(), settings }, 'setting update');
 }
 
 export function appendAgentEvent(agentKey, summary, detail) {
-  ensureLogDir();
-  if (!fs.existsSync(logPath)) return;
-  try {
-    const logData = JSON.parse(fs.readFileSync(logPath, 'utf-8'));
-    logData.agent_events.push({
-      created_at: new Date().toISOString(),
-      agent: agentKey,
-      summary,
-      detail
-    });
-    fs.writeFileSync(logPath, JSON.stringify(logData, null, 2), 'utf-8');
-  } catch (e) {
-    console.error('Failed to append agent event to decision log:', e.message);
-  }
+  append('agent_events', { created_at: new Date().toISOString(), agent: agentKey, summary, detail }, 'agent event');
 }
 
 export function readLog() {
-  ensureLogDir();
-  if (!fs.existsSync(logPath)) return null;
   try {
-    return JSON.parse(fs.readFileSync(logPath, 'utf-8'));
+    return loadLog();
   } catch (e) {
     console.error('Failed to read decision log:', e.message);
     return null;

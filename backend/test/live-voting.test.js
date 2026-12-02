@@ -145,10 +145,9 @@ test("live write-ins are real distinct options, and concurrent proposal clicks a
   for (const result of responses)
     assert.equal(result.status, 200, JSON.stringify(result.data));
   const matching = db
-    .prepare(
-      "SELECT id FROM poll_options WHERE poll_id = ? AND option_text = ?",
-    )
-    .all(poll.pollId, text);
+    .prepare("SELECT id, option_text FROM poll_options WHERE poll_id = ?")
+    .all(poll.pollId)
+    .filter((option) => option.option_text === text);
   assert.equal(matching.length, 1);
   assert.equal(
     db
@@ -179,10 +178,9 @@ test("live write-ins are real distinct options, and concurrent proposal clicks a
   );
   assert.equal(
     db
-      .prepare(
-        "SELECT COUNT(*) AS c FROM poll_options WHERE poll_id = ? AND option_text IN (?, ?)",
-      )
-      .get(poll.pollId, text, "Residents and workers").c,
+      .prepare("SELECT option_text FROM poll_options WHERE poll_id = ?")
+      .all(poll.pollId)
+      .filter((option) => [text, "Residents and workers"].includes(option.option_text)).length,
     2,
     "income restrictions must not be merged into a broader option",
   );
@@ -229,10 +227,9 @@ test("distinct legacy Other write-ins cannot combine into false consensus, and s
   assert.equal(current(poll).stability_started_at, null);
   assert.equal(
     db
-      .prepare(
-        "SELECT COUNT(*) AS c FROM messages WHERE room_id = ? AND text LIKE 'A quorum has been reached%'",
-      )
-      .get(poll.roomId).c,
+      .prepare("SELECT text FROM messages WHERE room_id = ?")
+      .all(poll.roomId)
+      .filter((message) => message.text.toLowerCase().startsWith("a quorum has been reached")).length,
     0,
   );
   for (const user of users.slice(0, 3))

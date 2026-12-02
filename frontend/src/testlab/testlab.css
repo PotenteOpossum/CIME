@@ -131,3 +131,9 @@
 .tl-muted { color: var(--tl-muted); font-size: 12px; }
 .tl-error { color: var(--tl-danger); }
 .tl-banner { margin: 8px 16px 0; }
+.tl-ai { font-size: 12px; gap: 4px; cursor: pointer; }
+.tl-ai input { margin: 0; }
+.tl-sim { display: flex; flex-direction: column; gap: 6px; padding-bottom: 8px; border-bottom: 1px solid var(--tl-line); }
+.tl-sim .tl-row button { flex: 1; }
+details.tl-card summary { cursor: pointer; }
+details.tl-card[open] summary { margin-bottom: 4px; }

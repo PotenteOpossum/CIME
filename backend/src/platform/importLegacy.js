@@ -4,6 +4,10 @@ import path from "node:path";
 import { randomUUID, randomBytes, createHash } from "node:crypto";
 import Database from "better-sqlite3";
 import { openStore } from "./store.js";
+import { masterKeyForCli } from "../security/cliKeys.js";
+import { KeyService } from "../security/keyService.js";
+import { configureKeyring, configurePlaintext } from "../security/keyring.js";
+import { writeSecureFile } from "../security/secureFiles.js";
 
 const args = Object.fromEntries(
   process.argv
@@ -26,6 +30,16 @@ const directory = path.resolve(process.env.CIME_DATA_DIR || "data");
 const store = await openStore({ dataDir: directory });
 let source, target;
 try {
+  const unlocked = await masterKeyForCli(store);
+  const keys = unlocked.masterKey
+    ? await KeyService.open(store, unlocked.masterKey, {
+        provider: unlocked.provider,
+        salt: unlocked.salt,
+        allowInitialize: unlocked.provider !== "unlock",
+      })
+    : null;
+  if (keys) configureKeyring(await keys.keysFor("platform"));
+  else configurePlaintext("CIME_KEY_PROVIDER=none");
   const [account] = await store.query(
     "SELECT id FROM accounts WHERE email = ? AND verified = 1",
     [args.owner.trim().toLowerCase()],
@@ -38,14 +52,22 @@ try {
   const decisionId = randomUUID();
   const runDir = path.join(directory, "runs", id);
   await fs.mkdir(runDir, { recursive: true, mode: 0o700 });
+  // From here on this process works with the new run's data keys.
+  if (keys) configureKeyring(await keys.keysFor(`run:${id}`));
   source = new Database(path.resolve(args.source), {
     readonly: true,
     fileMustExist: true,
   });
-  const snapshot = path.join(runDir, "legacy-source.db");
-  await source.backup(snapshot);
+  // The legacy database is kept only in memory and as an encrypted snapshot; no plain
+  // copy of it is written to the data directory.
+  const sourceBytes = source.serialize();
   source.close();
-  source = new Database(snapshot, { readonly: true });
+  writeSecureFile(path.join(runDir, "legacy-source.db.enc"), sourceBytes);
+  // An in-memory copy cannot use WAL: mark the copy's header as rollback-journal mode
+  // (bytes 18–19), as SQLite requires for deserialised WAL databases.
+  const memoryCopy = Buffer.from(sourceBytes);
+  if (memoryCopy[18] === 2 && memoryCopy[19] === 2) memoryCopy[18] = memoryCopy[19] = 1;
+  source = new Database(memoryCopy);
   process.env.CIME_DB_PATH = path.join(runDir, "chat.db");
   process.env.CIME_RUN_SCHEMA = `cime_run_${id.replaceAll("-", "")}`;
   process.env.CIME_CONFIG_DIR = path.join(runDir, "agent-config");
@@ -57,12 +79,11 @@ try {
     .all()
     .map((row) => row.name)
     .filter((name) => /^[a-z_]+$/.test(name));
-  if (!process.env.DATABASE_URL)
-    await fs.copyFile(snapshot, process.env.CIME_DB_PATH);
   const storage = await import("../config/db.js");
   target = storage.db;
   storage.initDb();
-  if (process.env.DATABASE_URL) {
+  const postgres = Boolean(process.env.DATABASE_URL);
+  {
     const targetTables = new Set(
       target
         .prepare("SELECT name FROM sqlite_master WHERE type='table'")
@@ -70,8 +91,11 @@ try {
         .map((row) => row.name),
     );
     const copyTables = tables.filter((name) => targetTables.has(name));
+    if (!postgres) target.pragma("foreign_keys = OFF");
     target.transaction(() => {
-      target.exec(`TRUNCATE ${copyTables.join(", ")} RESTART IDENTITY CASCADE`);
+      // Rows are copied through the encrypting database layer.
+      if (postgres) target.exec(`TRUNCATE ${copyTables.join(", ")} RESTART IDENTITY CASCADE`);
+      else for (const table of copyTables) target.prepare(`DELETE FROM ${table}`).run();
       for (const table of copyTables) {
         const targetColumns = new Set(
           target
@@ -90,6 +114,7 @@ try {
         for (const row of source.prepare(`SELECT * FROM ${table}`).all())
           insert.run(...columns.map((column) => row[column]));
         if (
+          postgres &&
           columns.includes("id") &&
           target
             .prepare(
@@ -112,6 +137,11 @@ try {
           throw new Error(`Row-count mismatch in ${table}`);
       }
     })();
+    if (!postgres) {
+      target.pragma("foreign_keys = ON");
+      if (target.prepare("PRAGMA foreign_key_check").all().length)
+        throw new Error("Imported data violates foreign keys");
+    }
   }
   const { initEnginePlatform } = await import("./engineRoutes.js");
   initEnginePlatform();
@@ -149,10 +179,20 @@ try {
     ["logs-dir", "logs", null],
   ]) {
     const from = args[argument] || (fallback ? path.resolve(fallback) : null);
-    if (from)
+    if (!from) continue;
+    if (folder !== "logs") {
       await fs.cp(path.resolve(from), path.join(runDir, folder), {
         recursive: true,
       });
+      continue;
+    }
+    // Legacy logs hold participant data: store them encrypted.
+    for (const entry of await fs.readdir(path.resolve(from), { withFileTypes: true }))
+      if (entry.isFile())
+        writeSecureFile(
+          path.join(runDir, "logs", entry.name),
+          await fs.readFile(path.join(path.resolve(from), entry.name)),
+        );
   }
   const config = {
     globalQuestion: legacyState.global_question,
@@ -192,6 +232,7 @@ try {
 } catch (error) {
   console.error(
     `Import failed: ${error.message}. The original source is unchanged.`,
+    process.env.CIME_DEBUG_IMPORT ? error.stack : "",
   );
   process.exitCode = 1;
 } finally {

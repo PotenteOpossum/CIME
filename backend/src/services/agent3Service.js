@@ -1,3 +1,4 @@
+import { completedSwipeVoterCount, distinctWriteIns, findOptionByLabel, mostCommonWriteIn, otherWriteInTallies, recentBotMessageExists, replaceMessagesStartingWith, writeInTalliesByTrimmedText } from './encryptedQueries.js';
 import { env } from '../config/env.js';
 import { db } from '../config/db.js';
 import {
@@ -60,14 +61,7 @@ function replaceOtherInRows(rows, pollId) {
   return rows.map(r => {
     let text = r.option_text;
     if (text && text.toLowerCase() === 'other') {
-      const custom = db.prepare(`
-        SELECT custom_option_text, COUNT(*) as c
-        FROM poll_votes
-        WHERE poll_id = ? AND custom_option_text IS NOT NULL AND TRIM(custom_option_text) != ''
-        GROUP BY custom_option_text
-        ORDER BY c DESC, custom_option_text ASC
-        LIMIT 1
-      `).get(pollId);
+      const custom = mostCommonWriteIn(pollId);
       if (custom && custom.custom_option_text) {
         text = custom.custom_option_text.trim();
       }
@@ -168,12 +162,7 @@ export function getReadinessParticipantGate(roomId, activeTurnMessages, sensitiv
 function emitVoteReadinessNotice(roomId, text) {
   // Multiple participants may request a vote within the same second. Avoid sending
   // an identical explanation repeatedly while still allowing updated counts to show.
-  const duplicate = db.prepare(`
-    SELECT id FROM messages
-    WHERE room_id = ? AND sender_id IS NULL AND text = ?
-      AND timestamp >= ?
-    LIMIT 1
-  `).get(roomId, text, new Date(Date.now() - 10_000).toISOString());
+  const duplicate = recentBotMessageExists(roomId, text, new Date(Date.now() - 10_000).toISOString());
   if (!duplicate) createBotMessage(roomId, text);
 }
 
@@ -406,18 +395,8 @@ function getContinuousRankingOptions(pollId, snapshot) {
   // A write-in is stored under the stable Other option during live voting. At
   // ranking time, expose its actual text rather than asking participants to rank
   // the generic word Other.
-  const writeIns = db.prepare(`
-    SELECT pv.custom_option_text AS option_text, COUNT(DISTINCT pv.user_id) AS votes
-    FROM poll_votes pv
-    JOIN poll_options po ON po.id = pv.option_id AND po.poll_id = ?
-    JOIN users u ON u.id = pv.user_id AND u.is_admin = 0
-    WHERE pv.poll_id = ?
-      AND LOWER(TRIM(po.option_text)) = 'other'
-      AND pv.custom_option_text IS NOT NULL
-      AND TRIM(pv.custom_option_text) != ''
-    GROUP BY TRIM(pv.custom_option_text)
-    ORDER BY votes DESC, MAX(pv.created_at) DESC
-  `).all(pollId, pollId);
+  const writeIns = otherWriteInTallies(pollId)
+    .sort((a, b) => b.votes - a.votes || (a.last_created_at < b.last_created_at ? 1 : a.last_created_at > b.last_created_at ? -1 : 0));
   for (const writeIn of writeIns) {
     if (!top.some((item) => item.option_text.toLowerCase() === writeIn.option_text.trim().toLowerCase())) {
       top.push({ option_text: writeIn.option_text.trim(), votes: Number(writeIn.votes || 0) });
@@ -2139,7 +2118,7 @@ export function countLegitimateFailedPolls(roomId, topicKey) {
     // decision to continue, not a failure. This only applies when there ARE votes — a zero-vote
     // poll must still count as failed (handled above).
     if (totalVotes > 0) {
-      const keepDiscussingOpt = db.prepare("SELECT id FROM poll_options WHERE poll_id = ? AND LOWER(option_text) = 'keep discussing'").get(p.id);
+      const keepDiscussingOpt = findOptionByLabel(p.id, 'keep discussing');
       if (keepDiscussingOpt) {
         const nonKeepVotes = db.prepare('SELECT COUNT(*) as c FROM poll_votes WHERE poll_id = ? AND option_id != ?').get(p.id, keepDiscussingOpt.id)?.c || 0;
         if (nonKeepVotes === 0) {
@@ -2378,14 +2357,13 @@ export function createMandatoryPoll(roomId, question, options, reason, suggestio
     if (finalOptions.length < 3) {
       // Query all distinct options from previous polls on this topic
       const topicKey = finalSuggestion || question;
-      const previousOptions = db.prepare(`
-        SELECT DISTINCT po.option_text
+      const previousOptions = [...new Set(db.prepare(`
+        SELECT po.option_text
         FROM poll_options po
         JOIN polls p ON p.id = po.poll_id
         WHERE p.room_id = ? AND (p.suggestion = ? OR p.question = ?)
-          AND LOWER(po.option_text) != 'other'
-          AND LOWER(po.option_text) != 'keep discussing'
-      `).all(roomId, topicKey, topicKey).map(r => r.option_text);
+      `).all(roomId, topicKey, topicKey).map(r => r.option_text)
+        .filter((text) => String(text).toLowerCase() !== 'other' && String(text).toLowerCase() !== 'keep discussing'))];
 
       // Filter out options already in finalOptions
       const currentLower = new Set(finalOptions.map(o => o.toLowerCase()));
@@ -3043,8 +3021,7 @@ export function repairPersonalPollSequence(roomId) {
     db.prepare("UPDATE polls SET is_closed = 1, closed_at = ?, closed_reason = 'personal_poll_queued' WHERE id = ?").run(nowIso(), poll.id);
   }
   if (legacyFallback) {
-    db.prepare("UPDATE messages SET text = ? WHERE room_id = ? AND text LIKE 'It looks like you might be away.%'")
-      .run('Please answer the current question in the poll. We will continue one question at a time, then ask how open you are to debate.', roomId);
+    replaceMessagesStartingWith(roomId, 'It looks like you might be away.', 'Please answer the current question in the poll. We will continue one question at a time, then ask how open you are to debate.');
   }
   if (polls.length > (current ? 1 : 0)) emitPollsUpdated(roomId);
 }
@@ -3247,14 +3224,7 @@ export function getAccumulatedDecisions(roomId) {
         let text = top.option_text;
         const lowerOpt = text.toLowerCase();
         if (lowerOpt === 'other') {
-          const custom = db.prepare(`
-            SELECT custom_option_text, COUNT(*) as c
-            FROM poll_votes
-            WHERE poll_id = ? AND custom_option_text IS NOT NULL AND TRIM(custom_option_text) != ''
-            GROUP BY custom_option_text
-            ORDER BY c DESC, custom_option_text ASC
-            LIMIT 1
-          `).get(poll.id);
+          const custom = mostCommonWriteIn(poll.id);
           if (custom && custom.custom_option_text) {
             text = custom.custom_option_text.trim();
           }
@@ -3471,27 +3441,7 @@ export async function resolvePoll(pollId, roomId) {
     )
     .get(roomId)?.c || 0;
   const votesCount = poll.poll_type === 'swipe'
-    ? (db.prepare(
-        `
-        SELECT COUNT(*) AS c
-        FROM (
-          SELECT sv.user_id
-          FROM swipe_votes sv
-          JOIN users u ON u.id = sv.user_id
-          JOIN poll_options po ON po.id = sv.option_id AND po.poll_id = ?
-          WHERE sv.poll_id = ?
-            AND u.is_admin = 0
-            AND LOWER(TRIM(po.option_text)) NOT IN ('other', 'keep discussing')
-          GROUP BY sv.user_id
-          HAVING COUNT(DISTINCT sv.option_id) >= (
-            SELECT COUNT(*)
-            FROM poll_options
-            WHERE poll_id = ?
-              AND LOWER(TRIM(option_text)) NOT IN ('other', 'keep discussing')
-          )
-        )
-        `
-      ).get(pollId, pollId, pollId)?.c || 0)
+    ? completedSwipeVoterCount(pollId)
     : (db.prepare(
         `
         SELECT COUNT(DISTINCT u.id) AS c
@@ -3697,12 +3647,14 @@ export async function resolvePoll(pollId, roomId) {
 
     if (generalQuestionRow && poll.question === expectedQuestionText) {
       const votersNo = db.prepare(`
-        SELECT u.id, u.username 
-        FROM poll_votes pv 
-        JOIN users u ON u.id = pv.user_id 
-        JOIN poll_options po ON po.id = pv.option_id 
-        WHERE pv.poll_id = ? AND (po.option_text LIKE '1%' OR po.option_text = 'No')
-      `).all(pollId);
+        SELECT u.id, u.username, po.option_text
+        FROM poll_votes pv
+        JOIN users u ON u.id = pv.user_id
+        JOIN poll_options po ON po.id = pv.option_id
+        WHERE pv.poll_id = ?
+      `).all(pollId)
+        .filter((row) => String(row.option_text).startsWith('1') || row.option_text === 'No')
+        .map(({ id, username }) => ({ id, username }));
       const settings = getDecisionSettings();
       if (settings.kick_out_no_voters === 2 && votersNo.length > 0) {
         let excludedCount = 0;
@@ -3920,9 +3872,7 @@ export async function resolvePoll(pollId, roomId) {
   }
 
   if (poll.poll_type === 'swipe') {
-    const writeIns = db.prepare(`SELECT TRIM(custom_option_text) AS option_text, COUNT(DISTINCT user_id) AS votes
-      FROM poll_votes WHERE poll_id = ? AND custom_option_text IS NOT NULL AND TRIM(custom_option_text) != ''
-      GROUP BY TRIM(custom_option_text)`).all(pollId);
+    const writeIns = writeInTalliesByTrimmedText(pollId);
     rows = rows.filter((row) => String(row.option_text).trim().toLowerCase() !== 'other');
     for (const writeIn of writeIns) {
       const existing = rows.find((row) => continuousAnnouncementKey(row.option_text) === continuousAnnouncementKey(writeIn.option_text));
@@ -4023,11 +3973,7 @@ export async function resolvePoll(pollId, roomId) {
         continue;
       }
       if (optText.toLowerCase() === 'other') {
-        const customOptions = db.prepare(`
-          SELECT DISTINCT custom_option_text
-          FROM poll_votes
-          WHERE poll_id = ? AND custom_option_text IS NOT NULL AND TRIM(custom_option_text) != ''
-        `).all(pollId).map(row => row.custom_option_text.trim());
+        const customOptions = distinctWriteIns(pollId).map(row => row.custom_option_text.trim());
 
         if (customOptions.length > 0) {
           actualTiedOptions.push(...customOptions);
@@ -4055,11 +4001,7 @@ export async function resolvePoll(pollId, roomId) {
       .filter(r => r.votes > 0 && r.option_text.toLowerCase() !== 'other' && r.option_text.toLowerCase() !== 'keep discussing')
       .map(r => r.option_text);
 
-    const customOptions = db.prepare(`
-      SELECT DISTINCT custom_option_text
-      FROM poll_votes
-      WHERE poll_id = ? AND custom_option_text IS NOT NULL AND TRIM(custom_option_text) != ''
-    `).all(pollId).map(row => row.custom_option_text.trim());
+    const customOptions = distinctWriteIns(pollId).map(row => row.custom_option_text.trim());
 
     logAgentEvent('agent3', 'Keep discussing clustering options', `Room ${roomId}, poll ${pollId}. Voted options: ${votedOptions.join(', ')}. Custom options: ${customOptions.join(', ')}`);
     const clusteredOptions = await clusterOptionsWithLLM(roomId, poll.suggestion || poll.question, poll.question, votedOptions, customOptions);
@@ -4099,21 +4041,16 @@ export async function resolvePoll(pollId, roomId) {
     resultsText = rows.map((r) => `${r.option_text}: ${r.votes}`).join('; ');
 
     // 2. Get only options that received at least 1 vote (excluding meta-options)
-    const votedOptions = db.prepare(`
-      SELECT DISTINCT po.option_text
+    const votedOptions = [...new Set(db.prepare(`
+      SELECT po.option_text
       FROM poll_votes pv
       JOIN poll_options po ON po.id = pv.option_id
       WHERE pv.poll_id = ?
-        AND LOWER(po.option_text) != 'other'
-        AND LOWER(po.option_text) != 'keep discussing'
-    `).all(pollId).map(row => row.option_text);
+    `).all(pollId).map(row => row.option_text)
+      .filter((text) => String(text).toLowerCase() !== 'other' && String(text).toLowerCase() !== 'keep discussing'))];
 
     // 3. Get custom options
-    const customOptions = db.prepare(`
-      SELECT DISTINCT custom_option_text
-      FROM poll_votes
-      WHERE poll_id = ? AND custom_option_text IS NOT NULL AND TRIM(custom_option_text) != ''
-    `).all(pollId).map(row => row.custom_option_text.trim());
+    const customOptions = distinctWriteIns(pollId).map(row => row.custom_option_text.trim());
 
     // 4. Cluster options with LLM
     logAgentEvent('agent3', 'First poll clustering options', `Room ${roomId}, poll ${pollId}. Voted options: ${votedOptions.join(', ')}. Custom options: ${customOptions.join(', ')}`);
@@ -4189,14 +4126,7 @@ export async function resolvePoll(pollId, roomId) {
   if (isAgreed) {
     let winningOption = top.option_text;
     if (winningOption && winningOption.toLowerCase() === 'other') {
-      const custom = db.prepare(`
-        SELECT custom_option_text, COUNT(*) as c
-        FROM poll_votes
-        WHERE poll_id = ? AND custom_option_text IS NOT NULL AND TRIM(custom_option_text) != ''
-        GROUP BY custom_option_text
-        ORDER BY c DESC, custom_option_text ASC
-        LIMIT 1
-      `).get(pollId);
+      const custom = mostCommonWriteIn(pollId);
       if (custom && custom.custom_option_text) {
         winningOption = custom.custom_option_text.trim();
       }
@@ -4398,11 +4328,7 @@ export async function resolvePoll(pollId, roomId) {
     .filter(r => r.votes > 0 && r.option_text.toLowerCase() !== 'other' && r.option_text.toLowerCase() !== 'keep discussing')
     .map(r => r.option_text);
 
-  const customOptions = db.prepare(`
-    SELECT DISTINCT custom_option_text
-    FROM poll_votes
-    WHERE poll_id = ? AND custom_option_text IS NOT NULL AND TRIM(custom_option_text) != ''
-  `).all(pollId).map(row => row.custom_option_text.trim());
+  const customOptions = distinctWriteIns(pollId).map(row => row.custom_option_text.trim());
 
   logAgentEvent('agent3', 'Subsequent poll clustering options', `Room ${roomId}, poll ${pollId}. Voted options: ${votedOptions.join(', ')}. Custom options: ${customOptions.join(', ')}`);
   const clusteredOptions = await clusterOptionsWithLLM(roomId, poll.suggestion || poll.question, poll.question, votedOptions, customOptions);
@@ -4683,7 +4609,7 @@ function buildDecisionRecapEntry({ topic, question, decision, pollType, totalVot
   const topOnePct = normalizedTotal > 0 ? Math.round((topOneVotes / normalizedTotal) * 100) : 0;
   const topTwoPct = normalizedTotal > 0 ? Math.round((topTwoVotes / normalizedTotal) * 100) : 0;
   const showThird = sorted.length > 2 && topTwoPct < 50;
-  const shownOptions = sorted.slice(0, showThird ? 3 : Math.min(sorted.length, 2));
+  const shownOptions = withTiedOptions(sorted, showThird ? 3 : 2);
   const leadingOption = shownOptions[0]?.text || decision || 'No decision yet';
 
   const optionLabel = (opt) => (opt ? `${opt.text} (${opt.votes})` : null);
@@ -4924,7 +4850,7 @@ export async function getDetailedConvergenceRecap(round = 2) {
       const topTwoVotes = sorted.slice(0, 2).reduce((sum, opt) => sum + (opt?.votes || 0), 0);
       const topCombinedPercentage = totalMembers > 0 ? Math.round((topTwoVotes / totalMembers) * 100) : 0;
       const includeTopThree = sorted.length > 2 && topCombinedPercentage < 50;
-      const shownOptions = sorted.slice(0, includeTopThree ? 3 : Math.max(2, Math.min(sorted.length, 2)));
+      const shownOptions = withTiedOptions(sorted, includeTopThree ? 3 : 2);
 
       let compatibility = null;
       if (shownOptions[1] && client && shownOptions[0]?.option_text && shownOptions[1]?.option_text && shownOptions[0].option_text.toLowerCase() !== shownOptions[1].option_text.toLowerCase()) {
@@ -5448,8 +5374,7 @@ export function recoverStuckTopicPolls() {
 export function refreshConvergenceSummaries() {
   for (const room of db.prepare("SELECT id, decision_round FROM rooms WHERE room_type = 'convergence' AND is_active = 1").all()) {
     const summary = getConvergenceSummaryData(room.decision_round - 1);
-    db.prepare("UPDATE messages SET text = ? WHERE room_id = ? AND text LIKE '[ConvergenceSummary=%'")
-      .run(`[ConvergenceSummary=${JSON.stringify(summary)}]`, room.id);
+    replaceMessagesStartingWith(room.id, '[ConvergenceSummary=', `[ConvergenceSummary=${JSON.stringify(summary)}]`);
   }
 }
 
@@ -6200,7 +6125,7 @@ export async function generateRoomAnalysisReport(roomId) {
           const denom = Math.max(1, agg.totalVoters || totalMembers);
           const top2 = sorted.slice(0, 2).reduce((s, o) => s + (o.votes || 0), 0);
           const includeTopThree = sorted.length > 2 && (top2 / denom) < 0.5;
-          const shownOptions = sorted.slice(0, includeTopThree ? 3 : Math.max(2, Math.min(sorted.length, 2)));
+          const shownOptions = withTiedOptions(sorted, includeTopThree ? 3 : 2);
           topicDataForLLM.push({
             topic,
             question,
@@ -6289,7 +6214,7 @@ export async function generateRoomAnalysisReport(roomId) {
     const top2Votes = sorted.slice(0, 2).reduce((sum, opt) => sum + (opt?.votes || 0), 0);
     const top2Percentage = totalMembers > 0 ? (top2Votes / scoreDenominator) : 0;
     const includeTopThree = sorted.length > 2 && top2Percentage < 0.5;
-    const shownOptions = sorted.slice(0, includeTopThree ? 3 : Math.max(2, Math.min(sorted.length, 2)));
+    const shownOptions = withTiedOptions(sorted, includeTopThree ? 3 : 2);
 
     topicDataForLLM.push({
       topic,
@@ -6368,7 +6293,7 @@ ${isPreliminary ? `1. Write a brief, concise results summary in Markdown format.
 4. For each Topic in the data:
    - Present the topic and its final decision.
    - Explicitly report the exact "decision_provenance" in natural language. Distinguish between a topic decided by a subset in the discussion groups and merely approved during the final review, versus a topic discussed and voted again by the full final-room group.
-   - List the top options (at least the top 2; if the top 2 got less than 50% combined, list the top 3 options). For each option, clearly report its votes/scores and percentage. Do NOT truncate option names.
+   - List the top options (at least the top 2; if the top 2 got less than 50% combined, list the top 3 options; always include options tied with the last one listed). For each option, clearly report its votes/scores and percentage. Do NOT truncate option names.
    - Briefly explain the level of agreement. Explain if the participants really approve the outcome (e.g. if 90%+ support it, say they overwhelmingly lean towards it; if it is a narrow majority or a tie, explain that the group is split or has slight preference).
    - Assess compatibility of the top options. Describe in words if the top options are complementary/compatible and can be implemented together, or if they represent an either/or trade-off (conflict).
 5. For the General Question / Global Proposal (the "is_general_question": true entry):
@@ -6395,6 +6320,20 @@ ${isPreliminary ? `1. Write a brief, concise results summary in Markdown format.
     db.prepare("UPDATE rooms SET recap_report = ?, collection_complete = CASE WHEN room_type = 'convergence' THEN 1 ELSE collection_complete END, timer_expires_at = NULL WHERE id = ?").run(fallbackReport, roomId);
     return fallbackReport;
   }
+}
+
+// The report lists the top 2 options (top 3 when the top 2 have under half the
+// votes). Options tied with the last one listed are included too, so a
+// three-way tie is never reported as if only two options received votes.
+export function withTiedOptions(sorted, count) {
+  const shown = sorted.slice(0, count);
+  const cutoff = Number(shown[shown.length - 1]?.votes);
+  if (!cutoff) return shown;
+  for (const option of sorted.slice(count)) {
+    if (Number(option.votes) !== cutoff) break;
+    shown.push(option);
+  }
+  return shown;
 }
 
 async function generateAndEmitFinalReport(roomId) {

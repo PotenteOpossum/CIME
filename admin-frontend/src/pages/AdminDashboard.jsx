@@ -47,22 +47,19 @@ export default function AdminDashboard() {
       return ['', ''];
     }
   });
-  const [cachedUsers, setCachedUsers] = useState(() => {
-    try {
-      const saved = storage.getItem('admin_users_cache') || transientStorage.getItem('admin_users_cache');
-      return saved ? JSON.parse(saved) : [];
-    } catch {
-      return [];
+  useEffect(() => {
+    for (const key of ['admin_users_cache', 'admin_rooms_cache']) {
+      try {
+        storage.removeItem(key);
+        transientStorage.removeItem(key);
+      } catch {
+        // Storage may be unavailable; nothing to remove then.
+      }
     }
-  });
-  const [cachedRooms, setCachedRooms] = useState(() => {
-    try {
-      const saved = storage.getItem('admin_rooms_cache') || transientStorage.getItem('admin_rooms_cache');
-      return saved ? JSON.parse(saved) : [];
-    } catch {
-      return [];
-    }
-  });
+  }, []);
+  // Kept in memory only: participant data never goes to browser storage.
+  const [cachedUsers, setCachedUsers] = useState([]);
+  const [cachedRooms, setCachedRooms] = useState([]);
 
   useEffect(() => {
     storage.setItem('cime_draft_global_question', globalQuestion || '');
@@ -71,28 +68,6 @@ export default function AdminDashboard() {
     storage.setItem('cime_draft_deliberation_questions', JSON.stringify(deliberationQuestions || []));
     storage.setItem('cime_draft_general_question_answers', JSON.stringify(generalQuestionAnswers || []));
   }, [globalQuestion, decisionContext, generalDescription, deliberationQuestions, generalQuestionAnswers]);
-
-  useEffect(() => {
-    if ((users || []).length > 0) {
-      try {
-        storage.setItem('admin_users_cache', JSON.stringify(users));
-      } catch {
-        // Ignore storage failures.
-      }
-      transientStorage.setItem('admin_users_cache', JSON.stringify(users));
-    }
-  }, [users]);
-
-  useEffect(() => {
-    if ((rooms || []).length > 0) {
-      try {
-        storage.setItem('admin_rooms_cache', JSON.stringify(rooms));
-      } catch {
-        // Ignore storage failures.
-      }
-      transientStorage.setItem('admin_rooms_cache', JSON.stringify(rooms));
-    }
-  }, [rooms]);
 
   const [error, setError] = useState('');
   const [info, setInfo] = useState('');
@@ -144,12 +119,6 @@ export default function AdminDashboard() {
       const rs = roomsResult.value.rooms || [];
       setRooms(rs);
       setCachedRooms(rs);
-      try {
-        storage.setItem('admin_rooms_cache', JSON.stringify(rs));
-      } catch {
-        // Ignore storage failures.
-      }
-      transientStorage.setItem('admin_rooms_cache', JSON.stringify(rs));
       if (rs.length > 0 && (!selectedRoomId || !rs.some((room) => room.id === selectedRoomId))) {
         setSelectedRoomId(rs[0].id);
       } else if (rs.length === 0) {
@@ -259,7 +228,9 @@ export default function AdminDashboard() {
         'intervention_max_per_topic'
       ]);
       const booleanSettings = new Set(['check_response_validity', 'intervention_enabled']);
-      const normalizedValue = numericSettings.has(key) ? Number(value) : (booleanSettings.has(key) ? !!value : value);
+      const normalizedValue = key === 'kick_out_no_voters'
+        ? (value ? 2 : 1)
+        : numericSettings.has(key) ? Number(value) : (booleanSettings.has(key) ? !!value : value);
       const result = await apiRequest('/admin/decision-process/settings', { method: 'PATCH', body: JSON.stringify({ [key]: normalizedValue }) }, token);
       setDecision((prev) => ({ ...prev, settings: result.settings || prev.settings }));
       await loadData();
@@ -530,6 +501,15 @@ const SETTING_LABELS = {
     notes: [
       'A user is considered inactive if they have not sent any chat messages or cast any votes in their active room.',
       'If a user is kicked out, they are removed from the room members list, allowing other processes to resume.'
+    ]
+  },
+  kick_out_no_voters: {
+    label: 'Exclude participants not open to debate',
+    help: 'Off (default): everyone continues to the group discussion. On: participants who answer "No" to the openness question leave after the interview.',
+    description: 'At the end of the private interview, participants say how open they are to debate on the main question. When this is on, anyone who answers "No" is removed from the process and cannot take part in the group discussion or the final vote.',
+    notes: [
+      'Leave this off for experiments: removing firm opponents changes who takes part and biases comparisons with other conditions.',
+      'Simplified CIME never excludes participants.'
     ]
   },
   intervention_enabled: {
@@ -1446,7 +1426,8 @@ function DecisionTab({
           const maxVal = maxVals[key] || 5;
           const defaultVal = key === 'consensus_sensitivity' ? 4 : (key === 'poll_approval_threshold' ? 1 : (key === 'minimum_votes_for_approval' ? 50 : (key === 'minimum_live_voting_duration_minutes' ? 1 : (key === 'consensus_stability_duration_seconds' ? 20 : (key === 'live_voting_duration_minutes' ? 5 : (key === 'suggestion_cooldown_seconds' ? 30 : ((key === 'time_before_poll_seconds' || key === 'time_before_final_vote_seconds') ? 10 : (key === 'maximum_visible_options' ? 8 : (key === 'poll_timer_minutes' ? 2 : (key === 'convergence_summary_minutes' ? 1 : (key === 'user_poll_rate_limit' ? 11 : (key === 'user_inactivity_timeout_minutes' ? 5 : (key === 'intervention_cooldown_seconds' ? 90 : 3)))))))))))));
           const currentVal = localSettings?.[key] !== undefined ? localSettings[key] : defaultVal;
-          const currentToggleVal = !!(localSettings?.[key] ?? decision.settings?.[key] ?? false);
+          const rawToggleVal = localSettings?.[key] ?? decision.settings?.[key] ?? false;
+          const currentToggleVal = key === 'kick_out_no_voters' ? Number(rawToggleVal) === 2 : !!rawToggleVal;
           const displayVal = (key === 'intervention_cooldown_seconds')
             ? `${currentVal} sec`
             : (key === 'intervention_max_per_topic')
@@ -1464,7 +1445,7 @@ function DecisionTab({
                   : (key === 'user_poll_rate_limit')
             ? (currentVal === 0 ? 'Disabled' : (currentVal === 11 ? 'Endless' : `${currentVal}/10`))
                 : `${currentVal}/${maxVal}`;
-          if (key === 'check_response_validity' || key === 'intervention_enabled') {
+          if (key === 'check_response_validity' || key === 'intervention_enabled' || key === 'kick_out_no_voters') {
             return <div key={key} className="rounded-2xl border border-white/5 bg-slate-900/40 p-4 shadow-inner text-sm flex flex-col justify-between">
               <div>
                 <div className="mb-2 flex items-center justify-between gap-2">

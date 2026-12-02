@@ -53,7 +53,7 @@ Existing `backend/chat.db` is never automatically reset or reassigned. Create an
 npm run import:legacy -- --source /absolute/path/chat.db --owner admin@example.org --title "Legacy experiment" --config-dir /absolute/path/agent-config --prompts-dir /absolute/path/prompts --logs-dir /absolute/path/logs
 ```
 
-The importer backs up the SQLite source read-only, checks copied row counts when transferring into PostgreSQL, preserves IDs and credentials, and creates an archived historical run. It never guesses separate historical experiments from message timestamps. The original database remains unchanged. Interrupted historical runs retain their data and do not resume timers. Use Repeat to create a new experiment.
+The importer reads the SQLite source read-only, keeps an encrypted snapshot of it (`legacy-source.db.enc`) and stores all imported participant data and legacy logs encrypted with the new run's key (the master key is asked for as with any key tool), checks copied row counts, preserves IDs and credentials, and creates an archived historical run. It never guesses separate historical experiments from message timestamps. The original database remains unchanged. Interrupted historical runs retain their data and do not resume timers. Use Repeat to create a new experiment.
 
 The legacy server is still available through `npm --prefix backend run start:legacy`, but it uses its own database and old admin setup and is not the hosted multi-admin platform.
 

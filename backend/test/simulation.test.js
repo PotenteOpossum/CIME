@@ -148,7 +148,7 @@ test("simulation participants, start, pause, resume and stop preserve setup and 
   ]);
   assert.equal((await request("/simulation/status")).data.canResume, true);
   process.env.CIME_ENGINE = "true";
-  db.prepare("INSERT INTO run_simulation VALUES (1, ?, 0)").run(
+  db.prepare("INSERT INTO run_simulation (id, config_json, running) VALUES (1, ?, 0)").run(
     JSON.stringify({
       ...simulation.getSimulationStatus(),
       personas,
@@ -356,9 +356,9 @@ test("simulation ballots match human swipe and live write-in rules", async () =>
   const swipeOption = Number(
     db
       .prepare(
-        "INSERT INTO poll_options(poll_id, option_text) VALUES (?, 'Residents')",
+        "INSERT INTO poll_options(poll_id, option_text) VALUES (?, ?)",
       )
-      .run(swipePoll).lastInsertRowid,
+      .run(swipePoll, "Residents").lastInsertRowid,
   );
   await simulation.simulateAgentVote(null, swipePoll, users[0].id, {
     swipeVotes: [{ optionId: swipeOption, direction: "left" }],

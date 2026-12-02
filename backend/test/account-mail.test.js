@@ -3,7 +3,12 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { accountMailConfigured, sendAccountMail } from "../src/platform/mail.js";
+import { randomBytes } from "node:crypto";
+import { accountMailConfigured, readOutbox, sendAccountMail } from "../src/platform/mail.js";
+import { configureKeyring } from "../src/security/keyring.js";
+
+// The outbox is written by the supervisor, which holds the platform data key.
+configureKeyring({ scope: "platform", keys: [{ id: "platform:v1", key: randomBytes(32) }], current: "platform:v1", lookup: "platform:v1" });
 
 async function fixture(t, mode, nodeEnv = "production") {
   const keys = ["NODE_ENV", "SMTP_URL", "CIME_MAIL_MODE"];
@@ -43,7 +48,10 @@ test("production outbox saves verification and reset links privately without ret
     assert.deepEqual(await sendAccountMail("admin@example.test", purpose, `https://example.test/${purpose}?token=secret`, dir), {});
   }
   const file = path.join(dir, "mail", "outbox.jsonl");
-  const records = (await fs.readFile(file, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+  const raw = await fs.readFile(file, "utf8");
+  assert.equal(raw.includes("secret"), false, "links are not stored in plain text");
+  assert.equal(raw.includes("admin@example.test"), false, "addresses are not stored in plain text");
+  const records = readOutbox(dir);
   assert.deepEqual(records.map((record) => record.purpose), ["verify", "reset"]);
   assert.equal(records[0].url, "https://example.test/verify?token=secret");
   assert.equal((await fs.stat(file)).mode & 0o777, 0o600);

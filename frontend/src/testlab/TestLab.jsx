@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { io } from "socket.io-client";
 import { platformRequest, saveAccount, accountToken } from "../platform/client.js";
-import { FAST_FULL_SETTINGS, NAMES, SCENARIOS } from "./scenarios.js";
+import { FAST_FULL_SETTINGS, NAMES, PERSONAS, SCENARIOS } from "./scenarios.js";
 import "./testlab.css";
 
 // Development-only page for testing Full and Simplified CIME with several
@@ -120,18 +120,32 @@ function Setup({ initial, busy, onCreate }) {
   );
 }
 
-function Tile({ index, participant, size, expanded, onExpand, reloadKey }) {
+function Tile({ index, participant, size, expanded, onExpand, reloadKey, simulated, onToggleSimulated }) {
   const src = tileUrl(index, participant.session);
+  const frame = useRef(null);
+  useEffect(() => {
+    frame.current?.contentWindow?.postMessage({ cimeTestLab: { follow: simulated } }, "*");
+  }, [simulated]);
   return (
     <div className={`tl-tile ${expanded ? "expanded" : ""}`} style={{ "--tile-h": `${size}px` }}>
       <div className="tl-tile-head">
         <strong>P{index + 1} · {participant.name}</strong>
         <span>
+          <label className="tl-inline tl-ai" title="Let the AI play this participant during a simulated discussion">
+            <input type="checkbox" checked={simulated} onChange={onToggleSimulated} /> AI plays
+          </label>
           <button type="button" onClick={onExpand}>{expanded ? "Shrink" : "Expand"}</button>
           <a href={src} target="_blank" rel="noreferrer">Open in tab</a>
         </span>
       </div>
-      <iframe key={reloadKey} title={participant.name} src={src} />
+      <iframe
+        key={reloadKey}
+        ref={frame}
+        title={participant.name}
+        src={src}
+        // Tell the tile whether to follow its participant from room to room.
+        onLoad={() => frame.current?.contentWindow?.postMessage({ cimeTestLab: { follow: simulated } }, "*")}
+      />
     </div>
   );
 }
@@ -154,7 +168,11 @@ export default function TestLab() {
   const [text, setText] = useState("");
   const [repeat, setRepeat] = useState(1);
   const [voteMode, setVoteMode] = useState("random");
+  const [simulating, setSimulating] = useState(false);
+  const [pace, setPace] = useState(8);
+  const [simCount, setSimCount] = useState(0);
   const sockets = useRef(new Map());
+  const simRef = useRef({ busy: new Set(), voted: new Set(), agreed: new Set(), lastSpoke: new Map(), ticking: false });
   const note = useCallback((line) => setLog((prev) => [`${time(new Date().toISOString())}  ${line}`, ...prev].slice(0, 60)), []);
 
   useEffect(() => () => {
@@ -251,7 +269,8 @@ export default function TestLab() {
           method: "POST",
           body: JSON.stringify({ username: NAMES[i] }),
         }, "");
-        participants.push({ name: NAMES[i], session });
+        const personas = PERSONAS[options.scenario] || [];
+        participants.push({ name: NAMES[i], session, persona: personas[i % personas.length] || "", simulated: true });
       }
       note(`${participants.length} participants joined. Press “Start discussion” when ready.`);
       const next = { ...options, runId: run.id, invite, participants };
@@ -263,6 +282,15 @@ export default function TestLab() {
       setExpanded(null);
       setShowSetup(false);
       setReloadKey((k) => k + 1);
+      setSimulating(false);
+      simRef.current = { busy: new Set(), voted: new Set(), agreed: new Set(), lastSpoke: new Map(), ticking: false };
+    });
+
+  const updateParticipant = (index, patch) =>
+    setLab((prev) => {
+      const next = { ...prev, participants: prev.participants.map((p, i) => (i === index ? { ...p, ...patch } : p)) };
+      saveLab(next);
+      return next;
     });
 
   const start = () =>
@@ -300,22 +328,145 @@ export default function TestLab() {
     return socket;
   }
 
+  async function emitMessage(p, roomId, message) {
+    const socket = socketFor(p);
+    if (!socket.connected)
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("chat connection timed out")), 8000);
+        socket.once("connect", () => { clearTimeout(timer); resolve(); });
+        socket.once("connect_error", (e) => { clearTimeout(timer); reject(e); });
+      });
+    socket.emit("join_room", { roomId });
+    socket.emit("send_message", { roomId, text: message });
+  }
+
+  // One step of the simulated discussion. Participants with "AI plays" ticked
+  // answer the facilitator in their private interview, take turns in group
+  // rooms (at most one speaker per room per step), vote on open ballots and
+  // accept the collective review. The cheap model writes the text and picks
+  // votes; everything is sent through the participant's own connection.
+  async function simulateStep() {
+    const sim = simRef.current;
+    // A step that has not finished after 90 s is abandoned so the loop keeps going.
+    if (sim.ticking && Date.now() - sim.startedAt < 90000) return;
+    sim.ticking = true;
+    sim.startedAt = Date.now();
+    const ask = (path, body) =>
+      platformRequest(engine(lab.runId, path), { method: "POST", body: JSON.stringify(body), signal: AbortSignal.timeout(60000) });
+    const speak = async ({ p }, room, force = false) => {
+      if (sim.busy.has(p.name)) return;
+      sim.busy.add(p.name);
+      try {
+        const { text: reply } = await ask("/admin/test-lab/reply", { userId: p.session.user.id, roomId: room.id, persona: p.persona, force });
+        if (reply) {
+          await emitMessage(p, room.id, reply);
+          sim.lastSpoke.set(p.name, Date.now());
+          note(`AI ${p.name} → ${room.name}: “${reply.length > 90 ? `${reply.slice(0, 90)}…` : reply}”`);
+        }
+      } catch (e) {
+        // A participant can move rooms between steps; the next step catches up.
+        if (!/not in this room/i.test(e.message)) note(`✗ AI ${p.name}: ${e.message}`);
+      } finally {
+        sim.busy.delete(p.name);
+      }
+    };
+    try {
+      const bots = lab.participants.filter((p) => p.simulated !== false);
+      const placed = await Promise.all(
+        bots.map(async (p) => ({
+          p,
+          rooms: await participantRooms(p).catch((e) => {
+            // CIME can end a participant's session, e.g. when they say they are
+            // not open to debate. Report it once and leave them out.
+            if (/rejoin|401/i.test(e.message) && !sim.left?.has(p.name)) {
+              (sim.left ||= new Set()).add(p.name);
+              note(`${p.name} is no longer in the discussion (CIME ended their session)`);
+            }
+            return [];
+          }),
+        })),
+      );
+      // Votes and the collective review.
+      await Promise.all(
+        placed.map(async ({ p, rooms: visible }) => {
+          for (const room of visible) {
+            if (room.room_type === "convergence" && !sim.agreed.has(`${p.name}:${room.id}`)) {
+              const review = await platformRequest(engine(lab.runId, `/rooms/${room.id}/convergence-status`), {}, p.session.token).catch(() => null);
+              if (review?.summaryAt && !review.finalized && !review.youAgreed && Math.random() < 0.4) {
+                sim.agreed.add(`${p.name}:${room.id}`);
+                await platformRequest(engine(lab.runId, `/rooms/${room.id}/convergence-agree`), { method: "POST", body: "{}" }, p.session.token).catch(() => {});
+                note(`AI ${p.name} accepted the review in ${room.name}`);
+              }
+            }
+            const { polls } = await platformRequest(engine(lab.runId, `/rooms/${room.id}/polls`), {}, p.session.token).catch(() => ({ polls: [] }));
+            for (const poll of polls || []) {
+              const key = `${p.name}:${poll.id}`;
+              const open = !poll.is_closed && (!poll.expires_at || new Date(poll.expires_at) > new Date());
+              if (!open || sim.voted.has(key) || Math.random() < 0.5) continue;
+              sim.voted.add(key);
+              try {
+                const { vote } = await ask("/admin/test-lab/vote", { userId: p.session.user.id, pollId: poll.id, persona: p.persona });
+                if (!vote) continue;
+                await platformRequest(engine(lab.runId, `/rooms/polls/${poll.id}/vote`), { method: "POST", body: JSON.stringify(vote) }, p.session.token);
+                note(`AI ${p.name} voted on “${String(poll.question).slice(0, 60)}”`);
+              } catch (e) {
+                sim.voted.delete(key); // try again in a later step
+                note(`✗ AI ${p.name} vote: ${e.message}`);
+              }
+            }
+          }
+        }),
+      );
+      // Messages.
+      const groups = new Map();
+      const turns = [];
+      for (const entry of placed) {
+        const room = entry.rooms.find((r) => r.room_type !== "personal" && r.is_active) || entry.rooms.find((r) => r.is_active);
+        if (!room) continue;
+        if (room.room_type === "personal") {
+          if (!room.collection_complete) turns.push(speak(entry, room));
+        }
+        else groups.set(room.id, { room, members: [...(groups.get(room.id)?.members || []), entry] });
+      }
+      for (const { room, members } of groups.values()) {
+        if (Math.random() < 0.2) continue;
+        // Random speaker, never the one who just spoke; people who have been
+        // quiet longer are more likely to talk, like in a real chat.
+        const latest = Math.max(0, ...members.map(({ p }) => sim.lastSpoke.get(p.name) || 0));
+        const pool = members.filter(
+          ({ p }) => !sim.busy.has(p.name) && (members.length < 2 || !latest || (sim.lastSpoke.get(p.name) || 0) !== latest),
+        );
+        const weight = ({ p }) => 10 + (Date.now() - (sim.lastSpoke.get(p.name) || Date.now() - 60000)) / 1000;
+        let roll = Math.random() * pool.reduce((sum, m) => sum + weight(m), 0);
+        const next = pool.find((m) => (roll -= weight(m)) <= 0) || pool[0];
+        // Nobody has spoken in this room yet: make sure the conversation starts.
+        if (next) turns.push(speak(next, room, !members.some(({ p }) => sim.lastSpoke.has(p.name))));
+      }
+      await Promise.all(turns);
+    } finally {
+      sim.ticking = false;
+      setSimCount((n) => n + 1);
+    }
+  }
+
+  useEffect(() => {
+    if (!simulating || status?.run?.status !== "active" || !lab) return undefined;
+    simulateStep().catch((e) => note(`✗ Simulation: ${e.message}`));
+    const timer = setInterval(() => simulateStep().catch((e) => note(`✗ Simulation: ${e.message}`)), pace * 1000);
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [simulating, pace, status?.run?.status, lab]);
+
   const sendAs = () =>
     act("Send", async () => {
       const p = lab.participants[sender];
       const visible = await participantRooms(p);
       const target = visible.find((r) => r.room_type !== "personal" && r.is_active) || visible.find((r) => r.is_active) || visible[0];
       if (!target) throw new Error(`${p.name} is not in a room yet`);
-      const socket = socketFor(p);
-      if (!socket.connected) await new Promise((resolve, reject) => {
-        socket.once("connect", resolve);
-        socket.once("connect_error", reject);
-      });
-      socket.emit("join_room", { roomId: target.id });
       const lines = text.trim() ? [text.trim()] : [];
       if (!lines.length) throw new Error("Type a message first");
       for (let i = 0; i < repeat; i += 1) {
-        socket.emit("send_message", { roomId: target.id, text: repeat > 1 ? `${lines[0]} (${i + 1})` : lines[0] });
+        await emitMessage(p, target.id, repeat > 1 ? `${lines[0]} (${i + 1})` : lines[0]);
         await new Promise((r) => setTimeout(r, 400));
       }
       note(`${p.name} → ${target.name}: “${lines[0]}”${repeat > 1 ? ` ×${repeat}` : ""}`);
@@ -413,6 +564,8 @@ export default function TestLab() {
               expanded={expanded === i}
               onExpand={() => setExpanded(expanded === i ? null : i)}
               reloadKey={reloadKey}
+              simulated={p.simulated !== false}
+              onToggleSimulated={() => updateParticipant(i, { simulated: p.simulated === false })}
             />
           ))}
           {!lab && !showSetup && <p className="tl-muted">Create a test to begin.</p>}
@@ -423,6 +576,24 @@ export default function TestLab() {
             <div className="tl-card">
               <h3>Controls</h3>
               {notStarted && <button className="tl-primary" disabled={busy} onClick={start}>Start discussion</button>}
+              {runStatus === "active" && (
+                <div className="tl-sim">
+                  <div className="tl-row">
+                    <button className={simulating ? "tl-danger" : "tl-primary"} onClick={() => setSimulating((v) => !v)}>
+                      {simulating ? "Stop simulated discussion" : "Simulate discussion"}
+                    </button>
+                    <select value={pace} onChange={(e) => setPace(Number(e.target.value))} title="Time between steps">
+                      <option value={4}>Fast</option>
+                      <option value={8}>Normal</option>
+                      <option value={15}>Slow</option>
+                    </select>
+                  </div>
+                  <p className="tl-muted">
+                    {lab.participants.filter((p) => p.simulated !== false).length} of {lab.participants.length} participants played by AI
+                    {simulating ? ` · step ${simCount}` : ""}. Untick “AI plays” on a tile to play that person yourself.
+                  </p>
+                </div>
+              )}
               {runStatus === "active" && (
                 <>
                   <div className="tl-row">
@@ -444,6 +615,16 @@ export default function TestLab() {
                 <button className="tl-danger" disabled={busy} onClick={() => act("Stop", async () => { await stopRun(lab.runId); note("Run stopped"); })}>Stop run</button>
               )}
             </div>
+
+            <details className="tl-card">
+              <summary><b>Personas</b> <span className="tl-muted">· who the AI plays</span></summary>
+              {lab.participants.map((p, i) => (
+                <label key={p.name}>
+                  P{i + 1} · {p.name}
+                  <textarea rows={2} value={p.persona || ""} onChange={(e) => updateParticipant(i, { persona: e.target.value })} />
+                </label>
+              ))}
+            </details>
 
             {runStatus === "active" && (
               <div className="tl-card">

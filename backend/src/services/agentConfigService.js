@@ -35,7 +35,9 @@ const defaultSettings = {
   clustering_strategy: 'topic_preference',
   clustering_min_users_per_room: 2,
   clustering_min_rooms: 2,
-  kick_out_no_voters: 2,
+  // 1 keeps participants who say they are not open to debate; 2 removes them
+  // after the interview. Keep is the default so no one is excluded for their view.
+  kick_out_no_voters: 1,
   user_poll_rate_limit: 11,
   user_inactivity_timeout_minutes: 5,
   intervention_enabled: INTERVENTION_DEFAULTS.enabled,
@@ -165,7 +167,7 @@ export function getDecisionSettings() {
     clustering_strategy: normalizeClusteringStrategy(merged.clustering_strategy),
     clustering_min_users_per_room: clampPositiveInt(merged.clustering_min_users_per_room, 2, 2, 50),
     clustering_min_rooms: clampPositiveInt(merged.clustering_min_rooms, 2, 1, 50),
-    kick_out_no_voters: clampPositiveInt(merged.kick_out_no_voters, 2, 1, 2),
+    kick_out_no_voters: clampPositiveInt(merged.kick_out_no_voters, 1, 1, 2),
     user_poll_rate_limit: clampPositiveInt(merged.user_poll_rate_limit, 11, 0, 11),
     user_inactivity_timeout_minutes: clampPositiveInt(merged.user_inactivity_timeout_minutes, 5, 3, 15),
     ...interventionSettingsToDecision(normalizeInterventionSettings({
@@ -205,7 +207,7 @@ export function updateDecisionSettings(patch) {
     next.clustering_min_rooms = clampPositiveInt(patch.clustering_min_rooms, current.clustering_min_rooms, 1, 50);
   }
   if (patch.kick_out_no_voters !== undefined) {
-    next.kick_out_no_voters = clampPositiveInt(patch.kick_out_no_voters, 2, 1, 2);
+    next.kick_out_no_voters = clampPositiveInt(patch.kick_out_no_voters, current.kick_out_no_voters, 1, 2);
   }
   if (patch.user_poll_rate_limit !== undefined) {
     next.user_poll_rate_limit = clampPositiveInt(patch.user_poll_rate_limit, 11, 0, 11);

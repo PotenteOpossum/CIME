@@ -76,7 +76,7 @@ export function interventionSettingsFor(roomType) {
 }
 
 // The current topic and when it started, for either room type.
-function currentTopic(room) {
+export function currentTopic(room) {
   if (room.room_type === "plenary") {
     const session = getSimplifiedSession(room.id);
     if (!session || session.stage !== "discussing") return null;

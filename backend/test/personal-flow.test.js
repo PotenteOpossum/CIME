@@ -57,10 +57,9 @@ const onlyPoll = (id) => {
 };
 async function vote(user, poll, label) {
   const option = db
-    .prepare(
-      "SELECT id FROM poll_options WHERE poll_id = ? AND option_text = ?",
-    )
-    .get(poll.id, label);
+    .prepare("SELECT id, option_text FROM poll_options WHERE poll_id = ? ORDER BY id")
+    .all(poll.id)
+    .find((candidate) => candidate.option_text === label);
   assert.ok(option, label);
   db.prepare(
     "INSERT INTO poll_votes(poll_id, option_id, user_id, created_at) VALUES (?, ?, ?, ?)",
@@ -282,10 +281,9 @@ test("personal interview, inactivity ballots, routing and recovery remain sequen
     ).lastInsertRowid,
   );
   const futureOption = db
-    .prepare(
-      "SELECT id FROM poll_options WHERE poll_id = ? AND option_text = 'Municipal tax'",
-    )
-    .get(legacy[1]);
+    .prepare("SELECT id, option_text FROM poll_options WHERE poll_id = ? ORDER BY id")
+    .all(legacy[1])
+    .find((option) => option.option_text === "Municipal tax");
   db.prepare(
     "INSERT INTO poll_votes(poll_id,option_id,user_id,created_at) VALUES (?, ?, ?, ?)",
   ).run(legacy[1], futureOption.id, recovery.id, new Date().toISOString());

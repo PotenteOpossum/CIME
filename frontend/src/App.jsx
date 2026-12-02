@@ -16,10 +16,12 @@ import {
 } from "./platform/PlatformPages.jsx";
 import { participantRunId, routePath } from "./platform/client.js";
 import ParticipantGate from "./platform/ParticipantGate.jsx";
+import { isTestLabTile } from "./testlab/tileMode.js";
 
 // Development-only Test Lab (see src/testlab). Not included in production builds.
 const TestLab = import.meta.env.DEV ? lazy(() => import("./testlab/TestLab.jsx")) : null;
 const TestLabTile = import.meta.env.DEV ? lazy(() => import("./testlab/TestLabTile.jsx")) : null;
+const TestLabAutopilot = import.meta.env.DEV ? lazy(() => import("./testlab/TestLabAutopilot.jsx")) : null;
 
 function ProtectedRoute({ children }) {
   const { token } = useAuth();
@@ -55,6 +57,7 @@ export default function App() {
   return (
     <ParticipantGate>
       <GlobalAlert />
+      {TestLabAutopilot && isTestLabTile() && <Suspense fallback={null}><TestLabAutopilot /></Suspense>}
       <Routes>
         <Route path="/doc" element={<DocsPage />} />
         <Route

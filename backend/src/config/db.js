@@ -1,6 +1,9 @@
 import Database from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
 import { PostgresDatabase } from '../storage/postgres.js';
+import { protectDatabase } from '../security/protectedDb.js';
+import { ENGINE_REGISTRY } from '../security/sqlPolicy.js';
+import { encryptExistingEngineData } from '../security/migrateEncryption.js';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { DEFAULT_CHEAP_MODEL, DEFAULT_PRIMARY_MODEL, SUPPORTED_CHAT_MODELS, env } from './env.js';
@@ -11,11 +14,16 @@ const __dirname = path.dirname(__filename);
 // isolated SQLite file via CIME_DB_PATH so they never touch chat.db.
 const dbPath = process.env.CIME_DB_PATH || path.join(__dirname, '../../chat.db');
 
-export const db = process.env.DATABASE_URL && process.env.CIME_RUN_SCHEMA
+const rawDb = process.env.DATABASE_URL && process.env.CIME_RUN_SCHEMA
   ? new PostgresDatabase({ url: process.env.DATABASE_URL, schema: process.env.CIME_RUN_SCHEMA })
   : new Database(dbPath);
-db.pragma('journal_mode = WAL');
-db.pragma('foreign_keys = ON');
+rawDb.pragma('journal_mode = WAL');
+rawDb.pragma('foreign_keys = ON');
+// Overwrite deleted and replaced content instead of leaving it in free pages.
+rawDb.pragma('secure_delete = ON');
+// All engine code goes through this wrapper: participant content is encrypted before it
+// is written and decrypted after it is read (see src/security/).
+export const db = protectDatabase(rawDb, ENGINE_REGISTRY);
 
 function hasColumn(tableName, columnName) {
   const columns = db.prepare(`PRAGMA table_info(${tableName})`).all();
@@ -65,6 +73,9 @@ export function ensureAdminsInAllRooms() {
 }
 
 export function initDb() {
+  // Encrypt anything stored before encryption at rest was enabled, before any other
+  // initialisation step reads it.
+  encryptExistingEngineData(rawDb, ENGINE_REGISTRY);
   db.exec(`
     CREATE TABLE IF NOT EXISTS users (
       id INTEGER PRIMARY KEY AUTOINCREMENT,

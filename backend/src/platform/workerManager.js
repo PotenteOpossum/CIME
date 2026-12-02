@@ -5,15 +5,44 @@ import { fileURLToPath } from "node:url";
 import { randomToken, engineSecret, fail } from "./security.js";
 import { reserveModelCall } from "./modelBudget.js";
 import { constants as fsConstants } from "node:fs";
+import { appendSecureLine } from "../security/secureFiles.js";
+import { encryptionEnabled } from "../security/keyring.js";
 import { getDiscussionType } from '../../../shared/discussionSchema.mjs';
 
 const backendDir = fileURLToPath(new URL("../../", import.meta.url));
 
 export class WorkerManager {
-  constructor(store, dataDir) {
+  // Engine error output can quote participant messages or model answers, so with
+  // encryption it goes to an encrypted log in the run directory and the system journal
+  // only learns that an error happened (read it with npm run secure:read -- engine-log <run id>).
+  engineOutput(runId, directory, data) {
+    const text = String(data).trim();
+    if (!text) return;
+    if (!encryptionEnabled()) {
+      console.error(`[run ${runId}] ${text}`);
+      return;
+    }
+    try {
+      appendSecureLine(path.join(directory, "logs", "engine-errors.log"), `${new Date().toISOString()} ${text}`);
+    } catch (error) {
+      console.error(`[run ${runId}] engine error output could not be stored: ${error.code || error.name}`);
+      return;
+    }
+    const now = Date.now();
+    const last = this.lastErrorNotice.get(runId) || 0;
+    if (now - last > 60000) {
+      this.lastErrorNotice.set(runId, now);
+      console.error(`[run ${runId}] engine reported an error (encrypted run log: logs/engine-errors.log)`);
+    }
+  }
+
+  constructor(store, dataDir, keys = null) {
     this.store = store;
     this.dataDir = dataDir;
+    // Key service of the unlocked supervisor; null only in unencrypted development.
+    this.keys = keys;
     this.workers = new Map();
+    this.lastErrorNotice = new Map();
     this.pending = new Map();
     this.deleting = new Set();
     this.closing = false;
@@ -75,11 +104,18 @@ export class WorkerManager {
       if (error.code !== "EEXIST") throw error;
     }
     const key = randomToken();
+    // The run's data keys travel over a private pipe (fd 4) that only this child can
+    // read, never through its environment, command line or a file.
+    const keyMessage = this.keys
+      ? await this.keys.engineMessage(run.id)
+      : JSON.stringify({ mode: "plaintext" });
     const child = fork(path.join(backendDir, "src/server.js"), [], {
       cwd: backendDir,
-      stdio: ["ignore", "pipe", "pipe", "ipc"],
+      stdio: ["ignore", "pipe", "pipe", "ipc", "pipe"],
       env: {
         ...process.env,
+        CIME_KEY_FD: "4",
+        CIME_TEST_DATA_KEY: "",
         PORT: "0",
         HOST: "127.0.0.1",
         HTTPS_ENABLED: "false",
@@ -98,10 +134,10 @@ export class WorkerManager {
         CIME_LOG_DIR: path.join(directory, "logs"),
       },
     });
+    child.stdio[4].on("error", () => {});
+    child.stdio[4].end(keyMessage);
     child.stdout.on("data", () => {});
-    child.stderr.on("data", (data) =>
-      console.error(`[run ${run.id}] ${String(data).trim()}`),
-    );
+    child.stderr.on("data", (data) => this.engineOutput(run.id, directory, data));
     const worker = { child, key, run, lastUsed: Date.now(), stopping: false };
     child.once("exit", () => {
       if (this.workers.get(run.id) === worker) this.workers.delete(run.id);
@@ -245,6 +281,47 @@ export class WorkerManager {
       }
     }
   }
+  // A run's engine encrypts its stored data when it starts. This pass starts, one at a
+  // time, every run whose database is not encrypted yet, so runs stored before
+  // encryption was enabled do not stay in plain text until somebody opens them. Engines
+  // it started only for this are stopped again unless the run is live or was used.
+  async encryptStoredRuns() {
+    const summary = { encrypted: 0, failed: 0 };
+    if (!this.keys || !this.store.runEncrypted) return summary;
+    const runs = await this.store.query("SELECT * FROM runs ORDER BY created_at");
+    for (const run of runs) {
+      if (this.closing) break;
+      if (this.deleting.has(run.id)) continue;
+      try {
+        if (await this.store.runEncrypted(run.id)) continue;
+        const wasRunning = this.workers.has(run.id) || this.pending.has(run.id);
+        const worker = await this.ensure(run);
+        const startedAt = worker.lastUsed;
+        if (!(await this.store.runEncrypted(run.id))) throw new Error("the engine did not encrypt the run");
+        summary.encrypted++;
+        if (!wasRunning && worker.lastUsed === startedAt && !["active", "starting"].includes(worker.run.status))
+          await this.stop(run.id);
+      } catch (error) {
+        summary.failed++;
+        console.error("Encrypting stored run failed:", run.id, error.message);
+      }
+    }
+    return summary;
+  }
+  async stop(runId) {
+    const worker = this.workers.get(runId);
+    if (!worker) return;
+    worker.stopping = true;
+    if (worker.child.exitCode === null && worker.child.signalCode === null) await new Promise((resolve) => {
+      const timer = setTimeout(() => worker.child.kill("SIGKILL"), 5000);
+      worker.child.once("exit", () => {
+        clearTimeout(timer);
+        resolve();
+      });
+      worker.child.kill("SIGTERM");
+    });
+    if (this.workers.get(runId) === worker) this.workers.delete(runId);
+  }
   async remove(run) {
     this.deleting.add(run.id);
     await this.pending.get(run.id)?.catch(() => {});
@@ -262,6 +339,8 @@ export class WorkerManager {
       this.workers.delete(run.id);
     }
     await this.store.dropRunSchema?.(run.id);
+    // Without its keys, any leftover copy of this run's data stays unreadable.
+    await this.keys?.destroy(`run:${run.id}`);
     await fs.rm(path.join(this.dataDir, "runs", run.id), {
       recursive: true,
       force: true,

@@ -1,0 +1,21 @@
+# Encrypted CIME backup (see backend/src/security/backup.js).
+# Install as a user unit of the account that runs CIME (rootless Podman):
+#   ~/.config/systemd/user/cime-backup.service + cime-backup.timer
+#   systemctl --user daemon-reload && systemctl --user enable --now cime-backup.timer
+# TO CONFIRM ON THE SERVER: container name, path of the app inside the container, and
+# that pg_dump in the container matches the PostgreSQL 16 server.
+[Unit]
+Description=CIME encrypted backup
+After=cime-db.service cime-platform.service
+Requires=cime-db.service
+
+[Service]
+Type=oneshot
+# Only the PUBLIC age key(s) live on the server; the private key stays offline.
+Environment=CIME_BACKUP_KEEP=30
+ExecStart=/usr/bin/podman exec --env CIME_BACKUP_KEEP cime-platform npm --prefix /app/backend run backup
+Nice=10
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=default.target

@@ -1,3 +1,4 @@
+import { ensureOtherOption, swipedRealOptionCount } from './encryptedQueries.js';
 import { db } from '../config/db.js';
 import client from './llm.js';
 import { runWithWorkContext, throwIfWorkCancelled } from './workContext.js';
@@ -362,7 +363,7 @@ export async function simulateAgentVote(io, pollId, userId, voteData) {
     db.prepare('DELETE FROM poll_votes WHERE poll_id = ? AND user_id = ?').run(pollId, userId);
     if (normalizedVote.customOptionText) {
       let other = pollOptions.find((option) => option.option_text.trim().toLowerCase() === 'other');
-      if (!other) other = { id: Number(db.prepare("INSERT INTO poll_options(poll_id, option_text) VALUES (?, 'Other')").run(pollId).lastInsertRowid) };
+      if (!other) other = { id: ensureOtherOption(pollId) };
       db.prepare('INSERT INTO poll_votes(poll_id, option_id, user_id, created_at, rank, custom_option_text) VALUES (?, ?, ?, ?, 1, ?)').run(pollId, other.id, userId, nowIso(), normalizedVote.customOptionText);
     }
     db.prepare('DELETE FROM swipe_votes WHERE poll_id = ? AND user_id = ?').run(pollId, userId);
@@ -757,7 +758,7 @@ export async function runSimulationStep(io) {
             const options = db.prepare("SELECT id, option_text FROM poll_options WHERE poll_id = ? ORDER BY id ASC").all(poll.id);
             const swipeOptions = options.filter((option) => !['other', 'keep discussing'].includes(option.option_text.trim().toLowerCase()));
             const hasVoted = poll.poll_type === 'swipe'
-              ? (swipeOptions.length > 0 && ((db.prepare("SELECT COUNT(DISTINCT sv.option_id) AS c FROM swipe_votes sv JOIN poll_options po ON po.id = sv.option_id WHERE sv.poll_id = ? AND sv.user_id = ? AND LOWER(TRIM(po.option_text)) NOT IN ('other', 'keep discussing')").get(poll.id, member.id)?.c || 0) >= swipeOptions.length))
+              ? (swipeOptions.length > 0 && (swipedRealOptionCount(poll.id, member.id) >= swipeOptions.length))
               : db.prepare("SELECT 1 FROM poll_votes WHERE poll_id = ? AND user_id = ? LIMIT 1").get(poll.id, member.id);
             const latestHumanMessage = db.prepare('SELECT MAX(id) AS id FROM messages WHERE room_id = ? AND sender_id IS NOT NULL').get(room.id)?.id || 0;
             const reconsiderKey = `${cacheKey}-discussion-${latestHumanMessage}`;

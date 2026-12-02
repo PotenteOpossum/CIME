@@ -187,12 +187,13 @@ function readStoredAnalysis({
   const row = db
     .prepare(
       `
-    SELECT analysis_json
+    SELECT analysis_json, custom_option_text
     FROM custom_option_analyses
-    WHERE poll_id = ? AND user_id = ? AND option_id = ? AND custom_option_text = ?
+    WHERE poll_id = ? AND user_id = ? AND option_id = ?
   `,
     )
-    .get(pollId, userId, optionId, customOptionText);
+    .all(pollId, userId, optionId)
+    .find((candidate) => candidate.custom_option_text === customOptionText);
   if (!row) return null;
   const parsed = safeParseJson(row.analysis_json);
   if (parsed?.cacheKey !== cacheKey) return null;

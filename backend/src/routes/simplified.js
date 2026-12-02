@@ -50,7 +50,7 @@ simplifiedAdminRoutes.get("/overview", (_req, res) => {
     session?.stage === "completed"
       ? db
           .prepare(
-            "SELECT o.id, o.option_text, COUNT(v.user_id) AS votes FROM poll_options o LEFT JOIN poll_votes v ON v.poll_id = o.poll_id AND v.option_id = o.id WHERE o.poll_id = ? GROUP BY o.id, o.option_text ORDER BY o.id",
+            "SELECT o.id, o.option_text, COUNT(v.user_id) AS votes FROM poll_options o LEFT JOIN poll_votes v ON v.poll_id = o.poll_id AND v.option_id = o.id WHERE o.poll_id = ? GROUP BY o.id ORDER BY o.id",
           )
           .all(session.final_poll_id)
       : [];
