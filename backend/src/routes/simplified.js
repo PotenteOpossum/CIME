@@ -34,7 +34,7 @@ simplifiedAdminRoutes.get("/overview", (_req, res) => {
   const session = getSimplifiedSession();
   const participants = db
     .prepare(
-      "SELECT u.id, u.username FROM users u JOIN run_participants p ON p.user_id = u.id WHERE u.is_admin = 0 ORDER BY p.joined_at",
+      "SELECT u.id, u.username FROM users u JOIN run_participants p ON p.user_id = u.id WHERE u.is_admin = 0 AND u.excluded_at IS NULL ORDER BY p.joined_at",
     )
     .all();
   const topic = session?.config.deliberationQuestions[session.topic_index];

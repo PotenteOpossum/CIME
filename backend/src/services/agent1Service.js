@@ -68,6 +68,18 @@ export async function generateAgent1Reply({ roomId, triggerText, allowDuringPoll
   if (!room || room.is_active !== 1) return null;
   if (room.room_type === 'plenary') return generateSimplifiedReply({ roomId, triggerText, allowDuringPoll });
 
+  // The run can stay active while the conversation moves on.
+  const replyScope = () => {
+    const current = db.prepare('SELECT collection_complete, convergence_finalized, current_gathering_question_id, topic_memory_json FROM rooms WHERE id = ?').get(roomId);
+    if (!current) return null;
+    let memory;
+    try { memory = JSON.parse(current.topic_memory_json || '[]'); } catch { memory = []; }
+    const topic = Array.isArray(memory) && memory.find(item => item && !['resolved', 'unresolved', 'timed_out'].includes(item.status));
+    const poll = db.prepare('SELECT id FROM polls WHERE room_id = ? AND is_closed = 0 ORDER BY id DESC LIMIT 1').get(roomId);
+    return JSON.stringify([current.collection_complete, current.convergence_finalized, current.current_gathering_question_id, topic?.key, topic?.question, poll?.id]);
+  };
+  const initialScope = replyScope();
+
   // True while a convergence room is still inside its summary review window.
   const inConvergenceReview = room.room_type === 'convergence'
     && room.convergence_finalized !== 1
@@ -128,7 +140,7 @@ export async function generateAgent1Reply({ roomId, triggerText, allowDuringPoll
         : `You must NEVER discuss anything outside this room's assigned topic, even if it appears in the background context above, unless a participant explicitly raised it in this room's messages.`;
       currentTopicInstruction = `\nCRITICAL: ${scopeLine}\nRight now the group is on ONE of those topics:\n  Question: "${topicQuestion}"\n  Options currently on the table: ${topicOptions}\nStay strictly on THIS question and THESE options until it is resolved. Do NOT move to the room's other topics until the current one is done, do NOT evaluate the global question as a whole, and NEVER invent options or details.`;
     } else {
-      currentTopicInstruction = `\nCRITICAL: All topics have been resolved. Wait for the final phase.`;
+      currentTopicInstruction = `\nCRITICAL: All topic rounds have ended. Wait for the final phase.`;
     }
   }
 
@@ -254,7 +266,7 @@ export async function generateAgent1Reply({ roomId, triggerText, allowDuringPoll
   });
 
   throwIfWorkCancelled();
-  if (db.prepare('SELECT is_active FROM rooms WHERE id = ?').get(roomId)?.is_active !== 1
+  if (replyScope() !== initialScope || db.prepare('SELECT is_active FROM rooms WHERE id = ?').get(roomId)?.is_active !== 1
       || db.prepare('SELECT decision_run_id FROM system_state WHERE id = 1').get()?.decision_run_id !== runId) return null;
 
   const text = completion.choices?.[0]?.message?.content?.trim();

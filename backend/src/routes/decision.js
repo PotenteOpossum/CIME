@@ -18,6 +18,7 @@ function publicDecisionStatus() {
     global_question: status.global_question,
     discussion_type: status.discussion_type,
     simplified: status.simplified,
+    awaiting_topic_allocation: status.topic_allocation?.status === 'awaiting_admin',
     general_description: status.general_description,
     current_phase: status.current_phase,
     process_started_at: status.process_started_at,
@@ -82,6 +83,8 @@ router.post('/agent-chat', async (req, res) => {
     return res.json({ reply });
   }
   logAgentEvent('agent2', 'User asked for process status', `${req.user.username}: ${message}`);
+
+  if (status.awaiting_topic_allocation) return res.json({ reply: 'The private chats are complete. The organiser is choosing how to handle topics nobody selected before the discussion groups open.' });
 
   const fallback =
     `Current phase: ${status.current_phase}. ` +

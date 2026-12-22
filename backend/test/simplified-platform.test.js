@@ -114,6 +114,7 @@ test(
       ["GET", "/admin/llm-models"],
       ["GET", "/admin/simulation"],
       ["POST", "/admin/decision-process/showdown"],
+      ["POST", "/admin/decision-process/topic-allocation"],
       ["POST", "/admin/simulation/start"],
       ["POST", "/admin/rooms"],
       ["PUT", "/admin/rooms/1/members"],
@@ -163,6 +164,7 @@ test(
     });
     const config = {
       globalQuestion: "Improve the square?",
+      finalQuorumPercent: 100,
       decisionContext: "Study scenario",
       generalDescription: "Welcome everyone.",
       deliberationQuestions: [
@@ -215,6 +217,17 @@ test(
     const bob = await request(`/platform/invitations/${invite}/join`, {
       body: { username: "Bob" },
     });
+    const dropout = await request("/platform/invitations/" + invite + "/join", {
+      body: { username: "Absent" },
+    });
+    await request(
+      "/platform/runs/" +
+        run.id +
+        "/participants/" +
+        dropout.user.id +
+        "/exclude",
+      { token: owner.token, body: {} },
+    );
     for (const participant of [alice, bob])
       await request(`${engine}/surveys/pre/responses`, {
         token: participant.token,
@@ -297,10 +310,8 @@ test(
     const runDb = new Database(path.join(directory, "runs", run.id, "chat.db"));
     t.after(() => runDb.close());
     runDb
-      .prepare(
-        "UPDATE simplified_cime SET deadline_at = '2000-01-01T00:00:00.000Z' WHERE id = 1",
-      )
-      .run();
+      .prepare("UPDATE simplified_cime SET deadline_at = ? WHERE id = 1")
+      .run(new Date(Date.now() - 1000).toISOString());
     roomState = (
       await request(`${engine}/rooms/${room.id}/status`, { token: alice.token })
     ).status;
@@ -319,10 +330,8 @@ test(
     assert.equal(roomState.deadline_at, savedDeadline);
     assert.equal(runDb.prepare("SELECT COUNT(*) AS n FROM polls").get().n, 0);
     runDb
-      .prepare(
-        "UPDATE simplified_cime SET deadline_at = '2000-01-01T00:00:00.000Z' WHERE id = 1",
-      )
-      .run();
+      .prepare("UPDATE simplified_cime SET deadline_at = ? WHERE id = 1")
+      .run(new Date(Date.now() - 1000).toISOString());
     roomState = (
       await request(`${engine}/rooms/${room.id}/status`, { token: alice.token })
     ).status;
@@ -341,6 +350,17 @@ test(
       token: owner.token,
     });
     assert.equal(completed.run.status, "completed");
+    const finalExport = await request(
+      engine + "/admin/decision-process/export",
+      { token: owner.token },
+    );
+    assert.equal(finalExport.configuration.finalQuorumPercent, 100);
+    assert.equal(finalExport.records.exclusions.length, 1);
+    assert.match(
+      finalExport.records.rooms.find((item) => item.room_type === "plenary")
+        .recap_report,
+      /Quorum met .*2 of 2 required/,
+    );
     assert.equal(
       (
         await request(`/platform/participants/${run.id}`, {

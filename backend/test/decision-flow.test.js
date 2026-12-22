@@ -18,6 +18,7 @@ await fs.cp(
 );
 const { db, initDb } = await import("../src/config/db.js");
 initDb();
+await import("../src/services/simulationService.js");
 const { updateDecisionSettings } =
   await import("../src/services/agentConfigService.js");
 const { beginDecisionRun } =
@@ -153,7 +154,7 @@ test("all topics finish their voting chain despite the group deadline, then conv
   flow.recoverStuckTopicPolls();
   assert.equal(openPoll(group.roomId).poll_type, "ranking");
   await expire(openPoll(group.roomId));
-  assert.equal(memory(group.roomId)[0].status, "resolved");
+  assert.equal(memory(group.roomId)[0].status, "unresolved");
   assert.equal(
     flow.getUnresolvedRoomMemoryTopics(group.roomId)[0].key,
     "infrastructure",
@@ -238,15 +239,32 @@ test("all topics finish their voting chain despite the group deadline, then conv
     summary.topics.map((entry) => entry.key),
     ["exceptions", "infrastructure"],
   );
-  assert.ok(summary.topics.every((entry) => entry.status === "agreed"));
+  assert.deepEqual(summary.topics.map(entry => entry.status), ["open", "agreed"]);
   assert.equal(flow.isConvergenceReviewLocked(convergence.id), true);
   flow.finalizeConvergenceReviewWindow(convergence.id);
   flow.createTopicPoll(
     convergence.id,
     flow.getUnresolvedRoomMemoryTopics(convergence.id)[0],
   );
+  const retry = openPoll(convergence.id);
+  assert.equal(retry.suggestion, "exceptions");
+  assert.equal(retry.poll_type, "swipe");
+  for (const user of users)
+    for (const option of db.prepare("SELECT id FROM poll_options WHERE poll_id=?").all(retry.id))
+      db.prepare("INSERT INTO swipe_votes(poll_id,option_id,user_id,swipe_direction,created_at) VALUES (?,?,?,'left',?)")
+        .run(retry.id, option.id, user.id, past);
+  await flow.resolvePoll(retry.id, convergence.id);
+  const liveRetry = openPoll(convergence.id);
+  assert.equal(liveRetry.poll_type, "continuous");
+  db.prepare("UPDATE rooms SET room_timer_expired_at=? WHERE id=?").run(past, convergence.id);
+  await expire(liveRetry);
+  assert.equal(memory(convergence.id)[0].status, "unresolved");
+  assert.match(flow.generateDeterministicRoomStatus(convergence.id), /Accept the proposal/);
+  assert.deepEqual(flow.getAccumulatedDecisions(convergence.id), []);
+  await flow.finalizeContinuousReview(liveRetry.id, convergence.id);
+  flow.recoverStuckTopicPolls();
+  flow.recoverStuckTopicPolls();
   assert.equal(openPoll(convergence.id).suggestion, "general-question");
-
   // Historical timed-out topics must remain visible; one resolved group is
   // insufficient to pre-resolve a topic if another assigned group timed out.
   const historical = memory(group.roomId).map((entry) => ({
@@ -256,7 +274,7 @@ test("all topics finish their voting chain despite the group deadline, then conv
     summary: null,
   }));
   db.prepare(
-    "INSERT INTO rooms(name, room_type, decision_round, topic_memory_json) VALUES ('Timed-out group', 'group', 1, ?)",
+    "INSERT INTO rooms(name, room_type, decision_round, topic_memory_json,collection_complete) VALUES ('Timed-out group', 'group', 1, ?,1)",
   ).run(JSON.stringify(historical));
   // Repair cards saved by the old code, including when no room resolved a topic.
   const saved = memory(group.roomId);
@@ -283,6 +301,23 @@ test("all topics finish their voting chain despite the group deadline, then conv
   );
   const incomplete = flow.getConvergenceSummaryData(1);
   assert.ok(incomplete.topics.every((entry) => entry.status === "open"));
+  const finalVote = openPoll(convergence.id);
+  const accept = db.prepare("SELECT id,option_text FROM poll_options WHERE poll_id=?")
+    .all(finalVote.id).find(option => option.option_text === "Accept");
+  for (const user of users)
+    db.prepare("INSERT INTO poll_votes(poll_id,user_id,option_id,created_at) VALUES (?,?,?,?)")
+      .run(finalVote.id, user.id, accept.id, past);
+  await flow.resolvePoll(finalVote.id, convergence.id);
+  // Let the completion callback reconcile while the test database is still open.
+  await new Promise(resolve => setImmediate(resolve));
+  await flow.reconcileClosedDiscussionRooms();
+  await new Promise(resolve => setImmediate(resolve));
+  const finalReport = db.prepare("SELECT recap_report FROM rooms WHERE id=?").get(convergence.id).recap_report;
+  assert.match(finalReport, /Unresolved.*Everyone rejected/);
+  assert.match(finalReport, /Accept: 100%/);
+  assert.equal(db.prepare("SELECT current_phase FROM system_state WHERE id=1").get().current_phase, "completed");
+  assert.equal(flow.getUnresolvedRoomMemoryTopics(convergence.id).length, 0);
+
   const reopened = await createConvergenceDiscussionRoom({
     globalQuestion: "Accept the proposal?",
     decisions: [],

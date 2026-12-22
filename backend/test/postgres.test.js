@@ -142,6 +142,16 @@ test(
     assert.equal(introduction.participantIntroduction(userId).pending, null);
     assert.equal(introduction.introductionLocked(), true);
     assert.equal(introduction.introductionExport().acknowledgements.length, 1);
+    const allocation = await import('../src/services/topicAllocationService.js');
+    const { getDecisionSettings } = await import('../src/services/agentConfigService.js');
+    db.prepare("INSERT INTO user_topic_preferences(user_id,topic) VALUES (?, 'Trees')").run(userId);
+    const prepared = allocation.prepareTopicAllocation([{id:userId,username:'Alice'}],getDecisionSettings(),['Trees','Funding']);
+    assert.deepEqual(prepared.review.pendingTopics,['Funding']);
+    db.prepare("UPDATE system_state SET current_phase='gathering' WHERE id=1").run();
+    db.prepare("INSERT INTO gathering_questions(topic,question_text,question_order,is_general_question,created_at) VALUES ('Trees','Trees?',1,0,'now'), ('Funding','Funding?',2,0,'now')").run();
+    allocation.saveTopicAllocationChoices({revision:prepared.review.revision,decisions:[{topic:'Funding',action:'omit'}]});
+    assert.deepEqual(allocation.getTopicAllocationReview().omittedTopics,['Funding']);
+    db.prepare("UPDATE system_state SET current_phase='idle' WHERE id=1").run();
     const simplified = await import('../src/services/simplifiedCimeService.js');
     const { roomId } = simplified.startSimplifiedCime({ discussionType: 'simplified', globalQuestion: 'Improve the square?', decisionContext: 'Study scenario', deliberationQuestions: [{ topic: 'Trees', question_text: 'Where should trees go?', predefined_answers: ['Edges', 'Seating'], durationMinutes: 1 }] });
     const session = simplified.getSimplifiedSession(roomId);

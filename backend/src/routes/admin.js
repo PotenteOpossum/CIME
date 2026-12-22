@@ -1,3 +1,4 @@
+import { getTopicAllocationReview, saveTopicAllocationChoices } from '../services/topicAllocationService.js';
 import { ENGINE_REGISTRY } from '../security/sqlPolicy.js';
 import { createRouter } from "../middleware/router.js";
 import bcrypt from "bcrypt";
@@ -28,6 +29,8 @@ import {
 } from "../services/agent2Service.js";
 import {
   forceCloseOpenPersonalChats,
+  startStructuredInterview,
+  maybeAdvanceToGroupPhase,
   forceCreatePollFromDiscussion,
   completeDecision,
   getAccumulatedDecisions,
@@ -63,7 +66,6 @@ import {
 } from "../services/workContext.js";
 import {
   beginDecisionRun,
-  createDecisionWorkContext,
   getDecisionWorkVersion,
 } from "../services/decisionWorkService.js";
 import { cancelDecisionWork } from "../services/agent3Service.js";
@@ -83,7 +85,7 @@ import {
 
 import { createSimulationRecoveryCodes } from "../platform/engineRoutes.js";
 import { startSimplifiedCime } from '../services/simplifiedCimeService.js';
-import { getDiscussionType, defaultFinalAnswers } from '../../../shared/discussionSchema.mjs';
+import { validateBallots, getDiscussionType, defaultFinalAnswers } from '../../../shared/discussionSchema.mjs';
 
 const router = createRouter();
 router.use(authMiddleware, adminMiddleware);
@@ -350,101 +352,121 @@ router.post("/decision-process/start", async (req, res) => {
         .status(400)
         .json({ error: "At least one deliberation question is required" });
     }
-    await stopSimulation(false);
-    cancelDecisionWork();
-    beginDecisionRun({ mode: "human" });
-    ensurePersonalRoomsForAllUsers();
-    db.prepare("DELETE FROM agent_events").run();
-    db.prepare("DELETE FROM agent_instructions").run();
-    db.prepare("DELETE FROM gathering_questions").run();
-    db.prepare("DELETE FROM gathering_answers").run();
-    db.prepare("DELETE FROM topic_preference_responses").run();
-    db.prepare("DELETE FROM polls").run();
-    db.prepare("DELETE FROM poll_votes").run();
-    db.prepare("DELETE FROM room_decisions").run();
-    db.prepare("UPDATE rooms SET is_active = 0").run();
-    // Remove stale group/convergence/plenary rooms from any previous run so they don't linger on user
-    // dashboards or cause "(2)" name collisions when new rooms are created. Personal rooms are
-    // recreated fresh below.
-    db.prepare(
-      "DELETE FROM messages WHERE room_id IN (SELECT id FROM rooms WHERE room_type IN ('group','convergence','plenary'))",
-    ).run();
-    db.prepare(
-      "DELETE FROM room_members WHERE room_id IN (SELECT id FROM rooms WHERE room_type IN ('group','convergence','plenary'))",
-    ).run();
-    db.prepare(
-      "DELETE FROM rooms WHERE room_type IN ('group','convergence','plenary')",
-    ).run();
+    try {
+      validateBallots({ globalQuestion, deliberationQuestions, generalQuestionAnswers, finalQuorumPercent: req.body.finalQuorumPercent });
+    } catch (error) {
+      return res.status(400).json({ error: error.message });
+    }
     const settings = getDecisionSettings();
-    db.prepare(
-      `
-      UPDATE system_state
-      SET global_question = ?,
-          decision_context = ?,
-          general_description = ?,
-          current_phase = ?,
-          discussion_round = 0,
-          room_timer_minutes = ?,
-          active_topic_index = 0,
-          deliberation_config_json = ?,
-          showdown_initiated = 0
-      WHERE id = 1
-    `,
-    ).run(
-      cleanQuestion,
-      cleanContext,
-      cleanDescription,
-      "gathering",
-      Number(roomTimerMinutes) || settings.room_timer_minutes || 3,
-      JSON.stringify(normalizedQuestions),
-    );
-
-    const insertQ = db.prepare(
-      "INSERT INTO gathering_questions (topic, question_text, question_order, predefined_answers_json, is_general_question, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-    );
+    const answers = normalizeQuestionAnswers(generalQuestionAnswers);
+    const finalGeneralAnswers = answers.length ? answers : defaultGeneralAnswers();
+    // Prepare against the proposed configuration before publishing any live state.
+    const version = getDecisionWorkVersion();
+    const preparation = { workType: "setup", isCurrent: () => version === getDecisionWorkVersion() };
+    const proposed = {
+      generalDescription: cleanDescription,
+      adminGuidance: "",
+      questions: [...normalizedQuestions, {
+        topic: "general-question",
+        question_text: cleanQuestion,
+        predefined_answers_json: JSON.stringify(finalGeneralAnswers),
+        is_general_question: 1,
+      }],
+    };
+    let prompt;
+    let fallback = false;
+    try {
+      prompt = await runWithWorkContext(preparation, () =>
+        generatePreferencePrompt(cleanQuestion, cleanContext, proposed));
+    } catch (error) {
+      if (error.name === "AbortError" || !preparation.isCurrent()) throw error;
+      fallback = true;
+      prompt = await generatePreferencePrompt(cleanQuestion, cleanContext, { ...proposed, builtIn: true });
+    }
+    if (!preparation.isCurrent()) return res.status(409).json({ error: "The decision process changed during setup." });
+    await stopSimulation(false);
+    if (!preparation.isCurrent()) return res.status(409).json({ error: "The decision process changed during setup." });
+    cancelDecisionWork();
     const nowStr = new Date().toISOString();
-    db.transaction(() => {
-      normalizedQuestions.forEach((q) => {
+    const openingMessages = db.transaction(() => {
+      beginDecisionRun({ mode: "human" });
+      db.prepare("UPDATE system_state SET final_quorum_percent = ? WHERE id = 1").run(req.body.finalQuorumPercent ?? 0);
+      ensurePersonalRoomsForAllUsers();
+      db.prepare("DELETE FROM agent_events").run();
+      db.prepare("DELETE FROM agent_instructions").run();
+      db.prepare("DELETE FROM gathering_questions").run();
+      db.prepare("DELETE FROM gathering_answers").run();
+      db.prepare("DELETE FROM topic_preference_responses").run();
+      db.prepare("DELETE FROM polls").run();
+      db.prepare("DELETE FROM poll_votes").run();
+      db.prepare("DELETE FROM room_decisions").run();
+      db.prepare("UPDATE rooms SET is_active = 0").run();
+      // Remove stale group/convergence/plenary rooms from any previous run so they don't linger on user
+      // dashboards or cause "(2)" name collisions when new rooms are created. Personal rooms are
+      // recreated fresh below.
+      db.prepare(
+        "DELETE FROM messages WHERE room_id IN (SELECT id FROM rooms WHERE room_type IN ('group','convergence','plenary'))",
+      ).run();
+      db.prepare(
+        "DELETE FROM room_members WHERE room_id IN (SELECT id FROM rooms WHERE room_type IN ('group','convergence','plenary'))",
+      ).run();
+      db.prepare(
+        "DELETE FROM rooms WHERE room_type IN ('group','convergence','plenary')",
+      ).run();
+      db.prepare(
+        `
+        UPDATE system_state
+        SET global_question = ?,
+            decision_context = ?,
+            general_description = ?,
+            current_phase = ?,
+            discussion_round = 0,
+            room_timer_minutes = ?,
+            active_topic_index = 0,
+            deliberation_config_json = ?,
+            showdown_initiated = 0
+        WHERE id = 1
+      `,
+      ).run(
+        cleanQuestion,
+        cleanContext,
+        cleanDescription,
+        "gathering",
+        Number(roomTimerMinutes) || settings.room_timer_minutes || 3,
+        JSON.stringify(normalizedQuestions),
+      );
+
+      const insertQ = db.prepare(
+        "INSERT INTO gathering_questions (topic, question_text, question_order, predefined_answers_json, is_general_question, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+      );
+
+      db.transaction(() => {
+        normalizedQuestions.forEach((q) => {
+          insertQ.run(
+            q.topic,
+            q.question_text,
+            q.question_order,
+            q.predefined_answers_json,
+            q.is_general_question,
+            nowStr,
+          );
+        });
         insertQ.run(
-          q.topic,
-          q.question_text,
-          q.question_order,
-          q.predefined_answers_json,
-          q.is_general_question,
+          "general-question",
+          cleanQuestion,
+          normalizedQuestions.length + 1,
+          JSON.stringify(finalGeneralAnswers),
+          1,
           nowStr,
         );
-      });
-      // Admin-defined options for the final general-question vote. Trim, drop empties/dupes; fall
-      // back to the default openness scale if fewer than two valid options were provided.
-      const cleanedGeneralAnswers = [
-        ...new Set(
-          (Array.isArray(generalQuestionAnswers) ? generalQuestionAnswers : [])
-            .map((a) => String(a || "").trim())
-            .filter(Boolean),
-        ),
-      ];
-      const finalGeneralAnswers =
-        cleanedGeneralAnswers.length >= 2
-          ? cleanedGeneralAnswers
-          : defaultGeneralAnswers();
-      insertQ.run(
-        "general-question",
-        cleanQuestion,
-        normalizedQuestions.length + 1,
-        JSON.stringify(finalGeneralAnswers),
-        1,
-        nowStr,
-      );
-    })();
+      })();
 
-    const setupWork = createDecisionWorkContext({ workType: "setup" });
-    const prompt = await runWithWorkContext(setupWork, () =>
-      generatePreferencePrompt(cleanQuestion, cleanContext),
-    );
-    if (!setupWork.isCurrent())
-      return res
-        .status(409)
-        .json({ error: "The decision process was stopped or replaced." });
+      const messages = assignPromptToPersonalRooms(prompt, cleanQuestion, null);
+      if (fallback) {
+        for (const message of messages) startStructuredInterview(message.room_id);
+      }
+      return messages;
+    })();
     initializeLog(settings, cleanQuestion, cleanContext);
     const io = req.app.get("io");
     io.emit("process_started", {
@@ -452,9 +474,10 @@ router.post("/decision-process/start", async (req, res) => {
       generalDescription: cleanDescription,
       process_started_at: nowStr,
     });
-    assignPromptToPersonalRooms(prompt, cleanQuestion, io);
+    for (const message of openingMessages) io.to(`room:${message.room_id}`).emit("receive_message", message);
+    io.emit("rooms_updated");
     emitDecisionStatus(io);
-    return res.json({ ok: true, prompt });
+    return res.json({ ok: true, prompt, fallback });
   } catch (error) {
     return res
       .status(500)
@@ -940,6 +963,8 @@ router.post("/simulation/start", async (req, res) => {
         mode: "simulation",
         seed: simulationSeed,
       });
+
+      db.prepare("UPDATE system_state SET final_quorum_percent = ? WHERE id = 1").run(req.body.finalQuorumPercent ?? 0);
 
       // A simulation may be started directly from the Simulation tab, so repair
       // personal-room membership here as well as through the manual admin action.
@@ -5466,6 +5491,13 @@ router.get("/decision-process/export", (req, res) => {
   }
 });
 
+router.post('/decision-process/topic-allocation', async (req, res) => {
+  saveTopicAllocationChoices(req.body);
+  emitDecisionStatus(req.app.get('io'));
+  await maybeAdvanceToGroupPhase();
+  res.json({ allocation: getTopicAllocationReview() });
+});
+
 router.get("/monitoring", (req, res) => {
   try {
     const rooms = db
@@ -5575,7 +5607,7 @@ router.get("/monitoring", (req, res) => {
 
     const personalRooms = db
       .prepare(
-        "SELECT id, is_active, collection_complete FROM rooms WHERE room_type = 'personal' AND EXISTS (SELECT 1 FROM users u WHERE u.is_admin = 0 AND rooms.name = u.username || '-personal')",
+        "SELECT id, is_active, collection_complete FROM rooms WHERE room_type = 'personal' AND EXISTS (SELECT 1 FROM users u WHERE u.is_admin = 0 AND u.excluded_at IS NULL AND rooms.name = u.username || '-personal')",
       )
       .all();
     const personalSummary = {
@@ -5590,11 +5622,11 @@ router.get("/monitoring", (req, res) => {
       ).length,
       openPolls: db
         .prepare(
-          "SELECT COUNT(*) AS n FROM polls p JOIN rooms r ON r.id = p.room_id WHERE r.room_type = 'personal' AND p.is_closed = 0 AND EXISTS (SELECT 1 FROM users u WHERE u.is_admin = 0 AND r.name = u.username || '-personal')",
+          "SELECT COUNT(*) AS n FROM polls p JOIN rooms r ON r.id = p.room_id WHERE r.room_type = 'personal' AND p.is_closed = 0 AND EXISTS (SELECT 1 FROM users u WHERE u.is_admin = 0 AND u.excluded_at IS NULL AND r.name = u.username || '-personal')",
         )
         .get().n,
     };
-    return res.json({ rooms: result, personalSummary });
+    return res.json({ rooms: result, personalSummary, topicAllocation: getTopicAllocationReview() });
   } catch (error) {
     return res
       .status(500)

@@ -102,7 +102,7 @@ export function pendingIntroductionParticipants() {
   if (!getIntroduction().enabled) return [];
   return db
     .prepare(
-      "SELECT u.id, u.username FROM users u JOIN run_participants p ON p.user_id = u.id WHERE u.is_admin = 0 AND NOT EXISTS (SELECT 1 FROM introduction_reads r WHERE r.user_id = u.id)",
+      "SELECT u.id, u.username FROM users u JOIN run_participants p ON p.user_id = u.id WHERE u.is_admin = 0 AND u.excluded_at IS NULL AND NOT EXISTS (SELECT 1 FROM introduction_reads r WHERE r.user_id = u.id)",
     )
     .all();
 }

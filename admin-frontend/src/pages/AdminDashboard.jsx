@@ -1,3 +1,4 @@
+import TopicAllocationReview from '../../../shared/TopicAllocationReview.jsx';
 import { runId, storage, transientStorage } from '../platform/context.js';
 import { platformPath } from '../platform/platformApi.js';
 import { useEffect, useMemo, useRef, useState, Fragment, lazy, Suspense } from 'react';
@@ -89,6 +90,16 @@ export default function AdminDashboard() {
     setGeneralQuestionAnswers(restored.generalQuestionAnswers);
   };
 
+  const [allocationBusy, setAllocationBusy] = useState(false);
+  const [allocationError, setAllocationError] = useState('');
+  async function applyTopicChoices(choices) {
+    setAllocationBusy(true); setAllocationError('');
+    try {
+      await apiRequest('/admin/decision-process/topic-allocation', {method:'POST',body:JSON.stringify(choices)},token);
+      await loadData();
+    } catch(error) { setAllocationError(error.message); }
+    finally { setAllocationBusy(false); }
+  }
   const loadData = async () => {
     const [usersResult, roomsResult, decisionResult] = await Promise.allSettled([
       apiRequest('/admin/users', {}, token),
@@ -140,12 +151,7 @@ export default function AdminDashboard() {
     socket.on('polls_updated', () => loadData().catch(() => { }));
     socket.on('rooms_updated', () => loadData().catch(() => { }));
     socket.on('users_updated', () => loadData().catch(() => { }));
-    socket.on('decision_process_updated', (nextDecision) => {
-      const cleanDecision = nextDecision || { global_question: '', decision_context: '', general_description: '', current_phase: 'idle', phase1: { completed: 0, total: 0 }, deliberation_questions: [] };
-      setDecision(cleanDecision);
-      restoreSavedDecision(cleanDecision);
-      loadData().catch(() => { });
-    });
+    socket.on('decision_process_updated', () => loadData().catch(() => { }));
     return () => socket.disconnect();
   }, [token]);
 
@@ -321,7 +327,7 @@ export default function AdminDashboard() {
           {error ? <p className="mb-4 rounded-2xl bg-red-500/10 border border-red-500/20 p-3 text-red-400 text-sm font-medium">{error}</p> : null}
           {info ? <p className="mb-4 rounded-2xl bg-emerald-500/10 border border-emerald-500/20 p-3 text-emerald-400 text-sm font-medium">{info}</p> : null}
 
-          {activeMenu === 'decision' ? <DecisionTab decision={decision} globalQuestion={globalQuestion} setGlobalQuestion={setGlobalQuestion} decisionContext={decisionContext} setDecisionContext={setDecisionContext} generalDescription={generalDescription} setGeneralDescription={setGeneralDescription} deliberationQuestions={deliberationQuestions} setDeliberationQuestions={setDeliberationQuestions} generalQuestionAnswers={generalQuestionAnswers} setGeneralQuestionAnswers={setGeneralQuestionAnswers} chat={decisionAgentChat} sendMessage={sendDecisionAgentMessage} updateSetting={updateDecisionSetting} updateSettings={updateDecisionSettings} setCurrentSettingsAsDefault={setCurrentSettingsAsDefault} resetSettingsToDefault={resetSettingsToDefault} rooms={rooms} token={token} /> : null}
+          {activeMenu === 'decision' ? <DecisionTab allocationError={allocationError} allocationBusy={allocationBusy} onApplyTopicChoices={applyTopicChoices} decision={decision} globalQuestion={globalQuestion} setGlobalQuestion={setGlobalQuestion} decisionContext={decisionContext} setDecisionContext={setDecisionContext} generalDescription={generalDescription} setGeneralDescription={setGeneralDescription} deliberationQuestions={deliberationQuestions} setDeliberationQuestions={setDeliberationQuestions} generalQuestionAnswers={generalQuestionAnswers} setGeneralQuestionAnswers={setGeneralQuestionAnswers} chat={decisionAgentChat} sendMessage={sendDecisionAgentMessage} updateSetting={updateDecisionSetting} updateSettings={updateDecisionSettings} setCurrentSettingsAsDefault={setCurrentSettingsAsDefault} resetSettingsToDefault={resetSettingsToDefault} rooms={rooms} token={token} /> : null}
           {activeMenu === 'settings' ? <SettingsTab token={token} /> : null}
           {activeMenu === 'surveys' ? <SurveysTab token={token} /> : null}
           {activeMenu === 'users' ? <UsersTab users={users} newUser={newUser} setNewUser={setNewUser} createUser={createUser} deleteUser={deleteUser} /> : null}
@@ -495,13 +501,10 @@ const SETTING_LABELS = {
     ]
   },
   user_inactivity_timeout_minutes: {
-    label: 'User inactivity timeout',
-    help: 'Minutes of inactivity before warning a user about being kicked out (3 to 15, default 5).',
-    description: 'Enforces an inactivity check for participants. If they do not post messages or vote for X minutes, they receive a warning modal. If they do not interact within 1 minute, they are kicked out.',
-    notes: [
-      'A user is considered inactive if they have not sent any chat messages or cast any votes in their active room.',
-      'If a user is kicked out, they are removed from the room members list, allowing other processes to resume.'
-    ]
+    label: 'Inactivity reminder',
+    help: 'Minutes of inactivity before a reminder (3 to 15, default 5).',
+    description: 'Participants who stop messaging or voting see a dismissible reminder. They keep their place and voting rights even if they ignore it.',
+    notes: ['Reminders pause during mandatory votes.']
   },
   kick_out_no_voters: {
     label: 'Exclude participants not open to debate',
@@ -864,6 +867,9 @@ function downloadReportAsPdf(title, markdownText) {
 }
 
 function DecisionTab({
+  allocationError,
+  allocationBusy,
+  onApplyTopicChoices,
   decision,
   globalQuestion,
   setGlobalQuestion,
@@ -1138,6 +1144,8 @@ function DecisionTab({
 
     <div className="glass-panel rounded-3xl p-6">
       <h2 className="mb-5 text-xl font-semibold tracking-tight text-white">Decision Process</h2>
+      {allocationError && <p role="alert" className="text-red-600">{allocationError}</p>}
+      <TopicAllocationReview review={decision.topic_allocation} onSubmit={onApplyTopicChoices} busy={allocationBusy}/>
       <div className="grid gap-4 md:grid-cols-4">
         <div className="rounded-2xl border border-white/5 bg-slate-900/50 p-4 shadow-inner"><p className="text-xs uppercase font-bold tracking-wider text-slate-500 mb-1">Phase</p><p className="font-medium text-lg capitalize">{decision.current_phase}</p></div>
         <div className="rounded-2xl border border-white/5 bg-slate-900/50 p-4 shadow-inner"><p className="text-xs uppercase font-bold tracking-wider text-slate-500 mb-1">Phase 1</p><p className="font-medium text-lg">{decision.phase1?.completed || 0}/{decision.phase1?.total || 0} complete</p></div>

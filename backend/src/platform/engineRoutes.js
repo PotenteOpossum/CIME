@@ -89,6 +89,7 @@ export function createSimulationRecoveryCodes(userIds) {
 }
 
 export function issueEngineSession(user) {
+  if (user.excluded_at) throw error(403, "The organizer has excluded this participant from this run.");
   db.prepare("DELETE FROM run_sessions WHERE expires_at < ?").run(time());
   const sid = randomUUID();
   const expires = new Date(Date.now() + 7 * 86400000).toISOString();
@@ -178,7 +179,11 @@ export function engineRoutes() {
     const state = db.prepare("SELECT * FROM system_state WHERE id = 1").get();
     const participants = db
       .prepare(
-        `SELECT u.id, u.username, p.joined_at, p.prolific_pid, p.prolific_study_id, p.prolific_session_id FROM users u JOIN run_participants p ON p.user_id = u.id ORDER BY p.joined_at`,
+        `SELECT u.id, u.username, u.excluded_at, u.exclusion_stage, p.joined_at, p.prolific_pid, p.prolific_study_id, p.prolific_session_id,
+          r.collection_complete AS interview_complete
+          FROM users u JOIN run_participants p ON p.user_id = u.id
+          LEFT JOIN rooms r ON r.name = u.username || '-personal' AND r.room_type = 'personal'
+          ORDER BY p.joined_at`,
       )
       .all();
     const usage = db
@@ -186,7 +191,17 @@ export function engineRoutes() {
         "SELECT COUNT(*) AS calls, COALESCE(SUM(tokens_used), 0) AS tokens FROM llm_logs",
       )
       .get();
-    res.json({ phase: state.current_phase, participants, usage, admission });
+    if (state.current_phase === "idle") {
+      const reading = new Set(pendingIntroductionParticipants().map(row => row.id));
+      const survey = new Set(pendingPreSurveyParticipants().map(row => row.id));
+      for (const person of participants)
+        person.waiting_for = reading.has(person.id) ? "Topic description" : survey.has(person.id) ? "Pre-survey" : "Ready";
+    }
+    const notice = state.current_phase === "interrupted"
+      ? "No eligible participants remain. The run ended without a decision."
+      : state.current_phase === "gathering" && db.prepare("SELECT 1 FROM agent_events WHERE summary = 'Structured interview fallback' LIMIT 1").get()
+        ? "The AI interviewer was unavailable. Affected participants are using structured questions." : "";
+    res.json({ phase: state.current_phase, simulation: state.decision_run_mode === "simulation", participants, usage, admission, notice });
   });
   router.post("/admission", (req, res) =>
     exclusive(async () => {
@@ -385,7 +400,7 @@ export function engineRoutes() {
           "That username is already taken. Choose another or use your recovery code.",
         );
       if (
-        db.prepare("SELECT COUNT(*) AS n FROM run_participants").get().n >=
+        db.prepare("SELECT COUNT(*) AS n FROM run_participants p JOIN users u ON p.user_id = u.id WHERE u.excluded_at IS NULL").get().n >=
         admission.limit
       )
         throw error(409, "This experiment is full");
@@ -433,6 +448,39 @@ export function engineRoutes() {
     );
     res.json({ ok: true });
   });
+  router.post("/exclude-user", (req, res) => exclusive(async () => {
+    const { groupingInProgress, maybeAdvanceToGroupPhase, interruptDecisionProcess } = await import("../services/agent3Service.js");
+    const { userId, phase } = req.body;
+    const state = db.prepare("SELECT current_phase, decision_run_mode FROM system_state WHERE id = 1").get();
+    if (!["idle", "gathering"].includes(phase) || phase !== state.current_phase ||
+        state.decision_run_mode === "simulation" || groupingInProgress())
+      throw error(409, "The phase changed. Refresh the participant list.");
+    const person = db.prepare(`SELECT u.username, u.excluded_at, r.id AS room_id, r.collection_complete
+      FROM users u JOIN run_participants p ON p.user_id = u.id
+      LEFT JOIN rooms r ON r.name = u.username || '-personal' AND r.room_type = 'personal'
+      WHERE u.id = ? AND u.is_admin = 0`).get(userId);
+    if (!person) throw error(404, "Participant not found");
+    if (person.excluded_at || (phase === "gathering" && person.collection_complete))
+      throw error(409, "This participant is already excluded or has finished the interview.");
+    const stamp = time();
+    const empty = db.transaction(() => {
+      db.prepare("UPDATE users SET excluded_at = ?, exclusion_stage = ? WHERE id = ?").run(stamp, phase, userId);
+      db.prepare("UPDATE run_sessions SET revoked = 1 WHERE user_id = ?").run(userId);
+      if (person.room_id) {
+        db.prepare("UPDATE rooms SET is_active = 0, timer_expires_at = NULL WHERE id = ?").run(person.room_id);
+        db.prepare("UPDATE polls SET is_closed = 1, closed_at = ?, closed_reason = 'participant_excluded' WHERE room_id = ? AND is_closed = 0").run(stamp, person.room_id);
+      }
+      return !db.prepare("SELECT 1 FROM run_participants p JOIN users u ON u.id = p.user_id WHERE u.excluded_at IS NULL AND u.is_admin = 0 LIMIT 1").get();
+    })();
+    if (empty) {
+      admission.open = false;
+      db.prepare("UPDATE run_admission SET admission_open = 0 WHERE id = 1").run();
+      interruptDecisionProcess(false, "No eligible participants remain. The discussion ended without a decision.");
+    } else if (phase === "gathering") {
+      await maybeAdvanceToGroupPhase();
+    }
+    res.json({ ok: true, interrupted: empty });
+  }));
   router.post("/revoke-user", (req, res) => {
     db.prepare("UPDATE run_sessions SET revoked = 1 WHERE user_id = ?").run(
       req.body.userId,

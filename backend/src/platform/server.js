@@ -231,11 +231,11 @@ export async function createPlatform({
       if (!["active", "starting"].includes(worker.run.status)) continue;
       try {
         const state = await manager.call(worker.run, "/state");
-        if (state.phase === "completed") {
-          worker.run.status = "completed";
+        if (["completed", "interrupted"].includes(state.phase)) {
+          worker.run.status = state.phase;
           await store.query(
-            "UPDATE runs SET status = 'completed' WHERE id = ?",
-            [worker.run.id],
+            "UPDATE runs SET status = ? WHERE id = ?",
+            [state.phase, worker.run.id],
           );
         }
       } catch (error) {

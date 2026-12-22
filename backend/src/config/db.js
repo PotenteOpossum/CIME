@@ -154,6 +154,12 @@ export function initDb() {
       applied_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS topic_allocation (
+      id INTEGER PRIMARY KEY CHECK(id = 1),
+      decision_run_id TEXT,
+      analysis_json TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS user_topic_preferences (
       user_id INTEGER NOT NULL,
       topic TEXT NOT NULL,
@@ -497,6 +503,8 @@ export function initDb() {
     );
   `);
   if (!hasColumn('users', 'is_admin')) db.exec('ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0');
+  if (!hasColumn('users', 'excluded_at')) db.exec('ALTER TABLE users ADD COLUMN excluded_at TEXT');
+  if (!hasColumn('users', 'exclusion_stage')) db.exec('ALTER TABLE users ADD COLUMN exclusion_stage TEXT');
   if (!hasColumn('users', 'profile_info')) db.exec("ALTER TABLE users ADD COLUMN profile_info TEXT NOT NULL DEFAULT ''");
   if (!hasColumn('users', 'extracted_preferences')) db.exec("ALTER TABLE users ADD COLUMN extracted_preferences TEXT NOT NULL DEFAULT ''");
 
@@ -569,6 +577,7 @@ export function initDb() {
     `);
   }
 
+  if (!hasColumn('system_state', 'final_quorum_percent')) db.exec('ALTER TABLE system_state ADD COLUMN final_quorum_percent INTEGER NOT NULL DEFAULT 0');
   if (!hasColumn('system_state', 'discussion_round')) db.exec('ALTER TABLE system_state ADD COLUMN discussion_round INTEGER NOT NULL DEFAULT 0');
   if (!hasColumn('system_state', 'decision_context')) db.exec("ALTER TABLE system_state ADD COLUMN decision_context TEXT NOT NULL DEFAULT ''");
   if (!hasColumn('system_state', 'general_description')) db.exec("ALTER TABLE system_state ADD COLUMN general_description TEXT NOT NULL DEFAULT ''");

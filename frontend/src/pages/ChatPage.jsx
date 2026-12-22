@@ -67,8 +67,8 @@ export default function ChatPage() {
   const [pollSummaryData, setPollSummaryData] = useState(null);
   const [showRecapModal, setShowRecapModal] = useState(false);
   const [recapReport, setRecapReport] = useState('');
-  const [inactivityWarning, setInactivityWarning] = useState(false);
-  const [inactivitySeconds, setInactivitySeconds] = useState(60);
+  const [inactivityWarning, setInactivityWarning] = useState(null);
+  const dismissedInactivity = useRef(null);
   const hasAutoOpenedRef = useRef(false);
   const summaryAutoOpenRef = useRef(false);
   const displayedRoomRef = useRef(null);
@@ -338,20 +338,9 @@ export default function ChatPage() {
     try {
       const data = await apiRequest(`/rooms/${numericRoomId}/status`, {}, token);
       
-      if (data.kicked) {
-        alert("You have been removed from the discussion room due to inactivity.");
-        navigate('/dashboard');
-        return;
-      }
-
       setRoomStatus(data.status || null);
-
-      if (data.warning) {
-        setInactivityWarning(true);
-        setInactivitySeconds(data.remaining_seconds);
-      } else {
-        setInactivityWarning(false);
-      }
+      const warningKey = data.warning ? `${numericRoomId}:${data.warning_since}` : null;
+      setInactivityWarning(warningKey === dismissedInactivity.current ? null : warningKey);
     } catch (err) {
       console.error('Failed to load room status:', err);
     }
@@ -607,13 +596,6 @@ export default function ChatPage() {
     return () => clearInterval(intervalId);
   }, [isValidRoomId, numericRoomId, token]);
 
-  useEffect(() => {
-    if (!inactivityWarning) return undefined;
-    const intervalId = setInterval(() => {
-      setInactivitySeconds((prev) => Math.max(0, prev - 1));
-    }, 1000);
-    return () => clearInterval(intervalId);
-  }, [inactivityWarning]);
 
   useEffect(() => {
     scrollListToBottom(true);
@@ -621,7 +603,7 @@ export default function ChatPage() {
 
   const sendMessage = () => {
     const trimmed = text.trim();
-    if (!trimmed || !socketRef.current || (displayedRoom?.is_active === false && !displayedRoom?.collection_complete)) return;
+    if (!trimmed || !socketRef.current || (displayedRoom?.is_active === false)) return;
 
     socketRef.current.emit('send_message', { roomId: numericRoomId, text: trimmed });
     // Keep the on-screen keyboard open after sending, like WhatsApp — re-focus the textarea in
@@ -1356,34 +1338,14 @@ export default function ChatPage() {
         />
       )}
 
-      {inactivityWarning && (
-        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 backdrop-blur-sm animate-fade-in">
-          <div className="max-w-md w-full mx-4 bg-white dark:bg-[#1c1a17] border border-red-500/30 rounded-3xl p-8 shadow-xl text-center">
-            <div className="w-16 h-16 bg-red-500/10 rounded-full flex items-center justify-center mx-auto mb-4 border border-red-500/20">
-              <svg className="w-8 h-8 text-red-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
-              </svg>
-            </div>
-            <h3 className="text-lg font-bold text-white mb-2">Inactivity Warning</h3>
-            <p className="text-slate-300 text-sm mb-6 leading-relaxed">
-              You have been inactive. Please interact by sending a message or casting a vote within the next <strong className="text-red-400">{inactivitySeconds} seconds</strong>, or you will be removed from the room.
-            </p>
-            <button 
-              onClick={() => {
-                // Register real activity so the inactivity timer resets (there is no REST
-                // endpoint for posting messages — activity is tracked via the socket).
-                if (socketRef.current) {
-                  socketRef.current.emit('send_message', { roomId: numericRoomId, text: "I'm still here." });
-                }
-                setInactivityWarning(false);
-                loadRoomData().catch(() => {});
-              }}
-              className="w-full bg-red-600 hover:bg-red-700 text-white font-semibold py-3 px-4 rounded-full transition-all shadow-sm hover:shadow-md active:scale-[0.98] cursor-pointer"
-            >
-              I'm still here
-            </button>
-          </div>
-        </div>
+      {inactivityWarning && !runStopped && (
+        <aside role="status" className="fixed top-4 inset-x-4 mx-auto z-50 flex max-w-lg items-center gap-4 rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-slate-900 shadow-lg">
+          <span>You’ve been quiet for a while. You can keep reading or join in whenever you’re ready. Your place and voting rights are safe.</span>
+          <button type="button" className="font-semibold underline" onClick={() => {
+            dismissedInactivity.current = inactivityWarning;
+            setInactivityWarning(null);
+          }}>Dismiss</button>
+        </aside>
       )}
 
       {countdownVal !== null && activeNextRoom && (
@@ -1568,7 +1530,7 @@ export default function ChatPage() {
             <textarea
               ref={textareaRef}
               rows={1}
-              disabled={displayedRoom?.is_active === false && !displayedRoom?.collection_complete}
+              disabled={displayedRoom?.is_active === false}
               value={text}
               onChange={(e) => setText(e.target.value)}
               onKeyDown={(e) => {
@@ -1582,7 +1544,7 @@ export default function ChatPage() {
               style={{ maxHeight: `${MAX_INPUT_HEIGHT}px` }}
             />
             <button
-              disabled={(displayedRoom?.is_active === false && !displayedRoom?.collection_complete) || !text.trim()}
+              disabled={(displayedRoom?.is_active === false) || !text.trim()}
               onClick={sendMessage}
               aria-label="Send message"
               title="Send"

@@ -1,9 +1,11 @@
+const preferenceQuestion = 'Which of the following topics are most relevant or interesting to you? (Select all that apply)';
 import { ensureOtherOption } from '../services/encryptedQueries.js';
 import { createRouter } from '../middleware/router.js';
 import { db } from '../config/db.js';
 import { authMiddleware } from '../middleware/auth.js';
 import { evaluateResponseValidity } from '../services/responseValidityService.js';
 import {
+  getUnresolvedRoomMemoryTopics,
   maybeResolvePollEarlyForVote,
   generateRoomAnalysisReport,
   countLegitimateFailedPolls,
@@ -70,8 +72,6 @@ export function getPollsForRoom(roomId, userId) {
   const cleanUserId = typeof userId === 'number' ? userId : null;
   const room = db.prepare('SELECT room_type FROM rooms WHERE id = ?').get(roomId);
   const roomType = room?.room_type || 'group';
-  const generalQuestionRow = db.prepare('SELECT topic, question_text FROM gathering_questions WHERE is_general_question = 1 ORDER BY question_order DESC, id DESC LIMIT 1').get();
-
   const polls = db
     .prepare(
       `
@@ -91,19 +91,6 @@ export function getPollsForRoom(roomId, userId) {
     }));
 
   return polls.map((poll) => {
-    let isGlobalQuestion = false;
-    if (generalQuestionRow && (poll.suggestion === generalQuestionRow.topic || poll.question === generalQuestionRow.question_text)) {
-      isGlobalQuestion = true;
-    }
-
-    const isFirstPollOnTopic = !isGlobalQuestion && roomType !== 'personal' && (poll.suggestion || poll.question) && (() => {
-      const key = poll.suggestion || poll.question;
-      const priorCount = db.prepare(
-        'SELECT COUNT(*) as c FROM polls WHERE room_id = ? AND (suggestion = ? OR question = ?) AND id < ?'
-      ).get(roomId, key, key, poll.id)?.c || 0;
-      return priorCount === 0;
-    })();
-
     const isContinuous = poll.poll_type === 'continuous' || poll.poll_stage === 'continuous';
     let options = db
       .prepare('SELECT id, option_text FROM poll_options WHERE poll_id = ? ORDER BY id ASC')
@@ -280,16 +267,8 @@ export function getPollsForRoom(roomId, userId) {
 
     return {
       ...poll,
-      max_choices: (() => {
-        if (poll.poll_type !== 'plurality') return 1;
-        if (poll.question && poll.question.toLowerCase().includes('select all that apply')) {
-          return options.length;
-        }
-        if (isFirstPollOnTopic || poll.chain_stage === 'multi_select' || (poll.question && (poll.question.includes('explore further') || poll.question.toLowerCase().includes('select one or more')))) {
-          return Math.min(3, options.length);
-        }
-        return 1;
-      })(),
+      max_choices: roomType === 'personal' && poll.question === preferenceQuestion
+        ? options.length : poll.chain_stage === 'multi_select' ? Math.min(3, options.length) : 1,
       my_vote_option_id: votes.length > 0 ? votes[0].option_id : null,
       my_vote_custom_text: votes.find((v) => v.custom_option_text)?.custom_option_text || null,
       my_ranked_options: votes.map((v) => v.option_id),
@@ -438,12 +417,9 @@ router.get('/:roomId/status', async (req, res) => {
       options: session.stage === 'discussing' ? topic.predefined_answers.filter((value) => value.trim()) : [] }, warning: false, remaining_seconds: 0 });
   }
 
-  let kicked = false;
-  let warning = false;
-  let remainingSeconds = 60;
+  let warningSince = null;
 
-  // An open mandatory poll keeps the participant eligible during the vote window;
-  // it does not prevent chat. This flag is only used to pause inactivity ejection.
+  // Pause reminders while a mandatory vote is open.
   const openMandatoryPoll = db
     .prepare(
       `
@@ -460,15 +436,12 @@ router.get('/:roomId/status', async (req, res) => {
     .get(roomId, nowIso());
 
   const isSimulatedAgent = !!(global.isSimulationRunning && global.simulatedPersonas && global.simulatedPersonas[req.user.id]);
-  // The inactivity kick only makes sense while the room is actively deliberating. A user
-  // returning later to a finished or deactivated room (e.g. to read the final report) must
-  // never be removed for "inactivity".
   const roomLifecycle = db.prepare('SELECT is_active, collection_complete FROM rooms WHERE id = ?').get(roomId);
   const statePhase = db.prepare('SELECT current_phase FROM system_state WHERE id = 1').get()?.current_phase;
   const roomIsLive = roomLifecycle?.is_active === 1
     && roomLifecycle?.collection_complete !== 1
     && ['gathering', 'discussing'].includes(statePhase);
-  if (!isAdmin && !isSimulatedAgent && !openMandatoryPoll && roomIsLive) {
+  if (roomMeta?.room_type !== 'personal' && !isAdmin && !isSimulatedAgent && !openMandatoryPoll && roomIsLive) {
     const settings = getDecisionSettings();
     const timeoutMin = settings.user_inactivity_timeout_minutes !== undefined ? settings.user_inactivity_timeout_minutes : 5;
     
@@ -483,8 +456,6 @@ router.get('/:roomId/status', async (req, res) => {
       WHERE user_id = ? AND poll_id IN (SELECT id FROM polls WHERE room_id = ?)
       ORDER BY created_at DESC LIMIT 1
     `).get(req.user.id, roomId);
-    // Start from 0 (not Date.now(), which previously made elapsed always ~0 so no one was ever
-    // kicked) and take the most recent real activity: a message, a vote, or a swipe vote.
     let lastActiveMs = 0;
     let hasActivity = false;
     if (lastMsg) {
@@ -500,61 +471,9 @@ router.get('/:roomId/status', async (req, res) => {
       hasActivity = true;
     }
 
-    // A user who has never interacted yet gets the benefit of the doubt (no kick); only a
-    // previously-active participant who then goes silent is treated as inactive.
-    const elapsedMin = hasActivity ? (Date.now() - lastActiveMs) / (60 * 1000) : 0;
-
-    if (elapsedMin >= timeoutMin + 1) {
-      db.prepare('DELETE FROM room_members WHERE user_id = ? AND room_id = ?').run(req.user.id, roomId);
-      
-      const timestamp = new Date().toISOString();
-      const msgText = `${req.user.username} has been removed from the discussion room due to inactivity.`;
-      db.prepare('INSERT INTO messages (room_id, sender_id, text, timestamp) VALUES (?, NULL, ?, ?)').run(roomId, msgText, timestamp);
-      
-      try {
-        const io = req.app.get('io');
-        if (io) {
-          io.in(`user:${req.user.id}`).socketsLeave(`room:${roomId}`);
-          io.to(`user:${req.user.id}`).emit('membership_revoked', { roomId });
-          io.to(`room:${roomId}`).emit('receive_message', {
-            id: Date.now(),
-            room_id: roomId,
-            sender_id: null,
-            sender_name: 'Bot',
-            text: msgText,
-            timestamp,
-            is_bot: true
-          });
-          io.to(`room:${roomId}`).emit('room_status_updated', { roomId });
-          io.to(`room:${roomId}`).emit('rooms_updated');
-          io.to(`user:${req.user.id}`).emit('rooms_updated');
-        }
-      } catch (err) {}
-
-      const openPolls = db.prepare('SELECT id FROM polls WHERE room_id = ? AND is_closed = 0').all(roomId);
-      for (const poll of openPolls) {
-        await maybeResolvePollEarlyForVote(poll.id, roomId).catch((error) => {
-          console.error('Failed to re-evaluate poll after inactivity kick:', error);
-        });
-      }
-
-      if (roomMeta?.room_type === 'personal') {
-        await maybeAdvanceToGroupPhase().catch((error) => {
-          console.error('Failed to advance group phase after inactivity kick:', error);
-        });
-      }
-
-      kicked = true;
-    } else if (elapsedMin >= timeoutMin) {
-      warning = true;
-      const totalWarningMs = (timeoutMin + 1) * 60 * 1000;
-      const elapsedMs = elapsedMin * 60 * 1000;
-      remainingSeconds = Math.max(0, Math.ceil((totalWarningMs - elapsedMs) / 1000));
+    if (hasActivity && Date.now() - lastActiveMs >= timeoutMin * 60_000) {
+      warningSince = lastActiveMs;
     }
-  }
-
-  if (kicked) {
-    return res.json({ kicked: true });
   }
 
   const room = db.prepare('SELECT room_type, collection_complete, topic_memory_json FROM rooms WHERE id = ?').get(roomId);
@@ -592,8 +511,7 @@ router.get('/:roomId/status', async (req, res) => {
     }
 
     if (!collectionComplete && room.room_type !== 'personal') {
-      const unresolved = memory.filter((entry) => String(entry.status || '').toLowerCase() !== 'resolved');
-      const activeTopicObj = unresolved[0];
+      const activeTopicObj = getUnresolvedRoomMemoryTopics(roomId)[0];
       if (activeTopicObj) {
         let topicKey = activeTopicObj.suggestion || activeTopicObj.key || activeTopicObj.question;
         const isGen = activeTopicObj.is_general_question || topicKey === 'general-question' || activeTopicObj.key === 'general-question';
@@ -618,8 +536,8 @@ router.get('/:roomId/status', async (req, res) => {
       tie_votes: tieVotes,
       points_decided: pointsDecided
     },
-    warning,
-    remaining_seconds: remainingSeconds
+    warning: warningSince !== null,
+    warning_since: warningSince
   });
 });
 router.post('/:roomId/reopen-topic', async (req, res) => {
@@ -722,7 +640,7 @@ router.get('/:roomId/convergence-status', (req, res) => {
 
 router.post('/polls/:pollId/vote', async (req, res) => {
   const pollId = Number(req.params.pollId);
-  const { optionId, optionIds, rankedOptions, customOptionText, swipeVotes, requestId, proposalMessageId } = req.body;
+  const { optionId, optionIds, rankedOptions, customOptionText, swipeVotes, requestId, proposalMessageId } = req.body || {};
   if (!Number.isInteger(pollId)) {
     return res.status(400).json({ error: 'Invalid pollId' });
   }
@@ -732,12 +650,12 @@ router.post('/polls/:pollId/vote', async (req, res) => {
     (!Array.isArray(rankedOptions) || rankedOptions.length === 0) &&
     (!Array.isArray(optionIds) || optionIds.length === 0) &&
     (!Array.isArray(swipeVotes) || swipeVotes.length === 0) &&
-    (!customOptionText || customOptionText.trim() === '')
+    (typeof customOptionText !== 'string' || !customOptionText.trim())
   ) {
     return res.status(400).json({ error: 'Invalid optionId, optionIds, rankedOptions, swipeVotes, or customOptionText' });
   }
 
-  const poll = db.prepare('SELECT id, room_id, question, is_closed, expires_at, poll_type, poll_stage FROM polls WHERE id = ?').get(pollId);
+  const poll = db.prepare('SELECT id, room_id, question, is_closed, expires_at, poll_type, poll_stage, chain_stage, suggestion FROM polls WHERE id = ?').get(pollId);
   if (!poll) return res.status(404).json({ error: 'Poll not found' });
   if (poll.is_closed === 1 || (poll.expires_at && poll.expires_at <= nowIso())) {
     return res.status(400).json({ error: 'Poll is closed' });
@@ -749,6 +667,27 @@ router.post('/polls/:pollId/vote', async (req, res) => {
     return res.status(403).json({ error: 'Admins are ghost observers and cannot vote.' });
   }
 
+  const preference = poll.question === preferenceQuestion
+    && db.prepare('SELECT room_type FROM rooms WHERE id = ?').get(poll.room_id)?.room_type === 'personal';
+  const fields = [optionId, optionIds, rankedOptions, swipeVotes, proposalMessageId].filter(value => value != null);
+  if (fields.length !== 1 || (optionId != null && !Number.isInteger(optionId)) || (optionIds != null && !Array.isArray(optionIds))) return res.status(400).json({ error: 'Submit one ballot type.' });
+  if (poll.poll_type === 'ranking') {
+    const allowed = new Set(db.prepare('SELECT id FROM poll_options WHERE poll_id = ?').all(pollId).map(row => row.id));
+    if (!Array.isArray(rankedOptions) || rankedOptions.length !== allowed.size ||
+        new Set(rankedOptions).size !== allowed.size || rankedOptions.some(id => !allowed.has(id))) {
+      return res.status(400).json({ error: 'Rank every option in this poll exactly once.' });
+    }
+  } else if (rankedOptions != null || (swipeVotes != null && poll.poll_type !== 'swipe') ||
+      (optionIds != null && (!Array.isArray(optionIds) || new Set(optionIds).size !== optionIds.length ||
+        (!preference && optionIds.length > (poll.chain_stage === 'multi_select' && poll.suggestion !== 'general-question' ? 3 : 1))))) {
+    return res.status(400).json({ error: 'Invalid selections for this poll.' });
+  }
+
+  if (preference && optionIds?.length > 1) {
+    const all = db.prepare('SELECT id, option_text FROM poll_options WHERE poll_id = ?').all(pollId)
+      .find(row => row.option_text.toLowerCase() === 'all topics');
+    if (all && optionIds.includes(all.id)) return res.status(400).json({ error: 'Select All topics by itself.' });
+  }
   let proposalText = null;
   if (Number.isInteger(proposalMessageId)) {
     const message = db.prepare('SELECT text FROM messages WHERE id = ? AND room_id = ? AND sender_id IS NULL').get(proposalMessageId, poll.room_id);
@@ -799,7 +738,7 @@ router.post('/polls/:pollId/vote', async (req, res) => {
     const timestamp = nowIso();
     const replaceVote = db.transaction(() => {
       const current = db.prepare('SELECT is_closed, expires_at FROM polls WHERE id = ?').get(pollId);
-      if (current.is_closed || (current.expires_at && current.expires_at <= nowIso())) throw new Error('Poll is closed');
+      if (!current || !assertRoomMember(req.user.id, poll.room_id) || current.is_closed || (current.expires_at && current.expires_at <= nowIso())) throw new Error('Poll is closed');
       // Option reuse and vote replacement commit together. Two clicks cannot create
       // two copies, and each participant always has exactly one current vote.
       if (isOther) continuousOptionId = ensureLiveOption(pollId, validatedCustomOptionText);
@@ -854,7 +793,7 @@ router.post('/polls/:pollId/vote', async (req, res) => {
 
   // Validation may await a model while the voting timer expires.
   const currentPoll = db.prepare('SELECT is_closed, expires_at FROM polls WHERE id = ?').get(pollId);
-  if (currentPoll.is_closed || (currentPoll.expires_at && currentPoll.expires_at <= nowIso())) return res.status(400).json({ error: 'Poll is closed' });
+  if (!currentPoll || !assertRoomMember(req.user.id, poll.room_id) || currentPoll.is_closed || (currentPoll.expires_at && currentPoll.expires_at <= nowIso())) return res.status(400).json({ error: 'Poll is closed' });
 
   // Handle swipe votes separately from normal poll votes
   if (poll.poll_type === 'swipe') {
@@ -951,7 +890,7 @@ router.post('/polls/:pollId/vote', async (req, res) => {
     throw error;
   }
 
-  if (poll.question && poll.question.toLowerCase().includes('relevant or interesting to you')) {
+  if (preference) {
     db.prepare('DELETE FROM user_topic_preferences WHERE user_id = ?').run(req.user.id);
     db.prepare('DELETE FROM topic_preference_responses WHERE poll_id = ? AND user_id = ?').run(pollId, req.user.id);
     const votedOptions = db.prepare(`

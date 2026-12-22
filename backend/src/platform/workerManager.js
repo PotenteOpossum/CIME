@@ -262,11 +262,14 @@ export class WorkerManager {
     for (const run of runs) {
       try {
         const state = await this.call(run, "/state");
-        if (state.phase === "completed")
+        if (["completed", "interrupted"].includes(state.phase)) {
           await this.store.query(
-            "UPDATE runs SET status = 'completed' WHERE id = ?",
-            [run.id],
+            "UPDATE runs SET status = ? WHERE id = ?",
+            [state.phase, run.id],
           );
+          const worker = this.workers.get(run.id);
+          if (worker) worker.run.status = state.phase;
+        }
         else if (run.status === "starting") {
           const status = state.phase === "idle" ? "failed" : "active";
           await this.store.query("UPDATE runs SET status = ? WHERE id = ?", [

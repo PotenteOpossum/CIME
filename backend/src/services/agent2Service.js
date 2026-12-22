@@ -9,6 +9,7 @@ import { appendAgentEvent } from './decisionLogService.js';
 import client from './llm.js';
 import { getGroupingSeed } from './decisionWorkService.js';
 import { getSimplifiedSettings } from './simplifiedSettingsService.js';
+import { requireTopicAllocation, getTopicAllocationReview, omittedAllocationTopics, discardPendingTopicAllocation } from './topicAllocationService.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -173,7 +174,7 @@ export async function generatePreferencePrompt(globalQuestion, decisionContext =
     shared_collection_policy: sharedCollectionPolicy
   });
   const adminGuidanceSection = extra ? `## Admin Guidance\n${extra}` : '';
-  if (!client) {
+  if (!client || proposed.builtIn) {
     return renderTemplate('agent2-templates.md#Preference Prompt Final', {
       agent1_prompt: basePrompt,
       shared_collection_policy: sharedPhase1CollectionPolicy,
@@ -251,7 +252,7 @@ export function getDecisionStatus() {
       })()
     }));
   const simulationParticipantIds = getSimulationParticipantIds();
-  const allParticipantIds = db.prepare('SELECT id FROM users WHERE is_admin = 0').all().map((row) => row.id);
+  const allParticipantIds = db.prepare('SELECT id FROM users WHERE is_admin = 0 AND excluded_at IS NULL').all().map((row) => row.id);
   const participantIdSet = simulationParticipantIds === null
     ? null
     : new Set(simulationParticipantIds);
@@ -334,6 +335,7 @@ export function getDecisionStatus() {
   return {
     global_question: state?.global_question || '',
     discussion_type: discussionType,
+    ...(discussionType === 'full' ? { topic_allocation: getTopicAllocationReview() } : {}),
     ...(discussionType === 'simplified' ? { simplified: { stage: simplified?.stage || 'waiting', topicNumber: simplified ? simplified.topic_index + 1 : 0, topicCount: simplifiedTopics.length, topic: simplifiedTopics[simplified?.topic_index]?.topic || null, deadline: simplified?.deadline_at || null } } : {}),
     decision_context: state?.decision_context || '',
     general_description: state?.general_description || '',
@@ -352,7 +354,12 @@ export function getDecisionStatus() {
 }
 
 export function emitDecisionStatus(io) {
-  if (io) io.emit('decision_process_updated', getDecisionStatus());
+  if (io) {
+    const { topic_allocation, ...status } = getDecisionStatus();
+    // Participant sockets receive the same event. Individual topic preferences
+    // and the organiser's allocation review belong only in authenticated admin reads.
+    io.emit('decision_process_updated', { ...status, awaiting_topic_allocation: topic_allocation?.status === 'awaiting_admin' });
+  }
 }
 
 export function assignPromptToPersonalRooms(promptMarkdown, globalQuestion, io = null, participantIds = null) {
@@ -383,7 +390,7 @@ export function assignPromptToPersonalRooms(promptMarkdown, globalQuestion, io =
       JOIN room_members rm ON rm.room_id = r.id
       JOIN users u ON u.id = rm.user_id
       WHERE r.room_type = 'personal'
-        AND u.is_admin = 0
+        AND u.is_admin = 0 AND u.excluded_at IS NULL
         AND r.name = u.username || '-personal'
         ${participantScopeSql}
       ORDER BY u.username ASC
@@ -481,7 +488,7 @@ export function createOrGetGlobalDiscussionRoom() {
 
 export function addAllUsersToRoom(roomId) {
   const simulationParticipantIds = getSimulationParticipantIds();
-  const users = db.prepare('SELECT id FROM users WHERE is_admin = 0').all()
+  const users = db.prepare('SELECT id FROM users WHERE is_admin = 0 AND excluded_at IS NULL').all()
     .filter((user) => simulationParticipantIds === null || simulationParticipantIds.includes(user.id));
   const insertMember = db.prepare(
     'INSERT INTO room_members (user_id, room_id) VALUES (?, ?) ON CONFLICT(user_id, room_id) DO NOTHING'
@@ -516,216 +523,6 @@ function targetRoomSizes(userCount, roomCount) {
   return Array.from({ length: roomCount }, (_unused, index) => base + (index < remainder ? 1 : 0));
 }
 
-function normalizeTopicSelection(rawTopics, allTopics) {
-  const allowed = new Set(allTopics);
-  const cleaned = [];
-  let selectedAllTopics = false;
-  for (const raw of Array.isArray(rawTopics) ? rawTopics : []) {
-    const topic = String(raw || '').trim();
-    if (!topic) continue;
-    if (topic.toLowerCase() === 'all topics') {
-      selectedAllTopics = true;
-      continue;
-    }
-    if (!allowed.has(topic)) continue;
-    if (!cleaned.includes(topic)) cleaned.push(topic);
-  }
-  if (cleaned.length >= allTopics.length && allTopics.length > 0) {
-    selectedAllTopics = true;
-  }
-  return {
-    selectedTopics: cleaned,
-    selectedAllTopics
-  };
-}
-
-function loadTopicPreferenceSelections(users, allTopics) {
-  const byUser = new Map();
-  const responseRows = db
-    .prepare(
-      `
-      SELECT user_id, selected_topics_json, selected_all_topics
-      FROM topic_preference_responses
-      ORDER BY id DESC
-    `
-    )
-    .all();
-
-  for (const row of responseRows) {
-    if (byUser.has(row.user_id)) continue;
-    let rawTopics = [];
-    try {
-      rawTopics = Array.isArray(row.selected_topics_json) ? row.selected_topics_json : JSON.parse(row.selected_topics_json || '[]');
-    } catch {
-      rawTopics = [];
-    }
-    const normalized = normalizeTopicSelection(rawTopics, allTopics);
-    byUser.set(row.user_id, {
-      selectedTopics: normalized.selectedTopics,
-      selectedAllTopics: row.selected_all_topics === 1 || normalized.selectedAllTopics
-    });
-  }
-
-  if (byUser.size === 0) {
-    const legacyRows = db.prepare('SELECT user_id, topic FROM user_topic_preferences').all();
-    const grouped = new Map();
-    for (const row of legacyRows) {
-      if (!grouped.has(row.user_id)) grouped.set(row.user_id, []);
-      grouped.get(row.user_id).push(row.topic);
-    }
-    for (const [userId, rawTopics] of grouped.entries()) {
-      const normalized = normalizeTopicSelection(rawTopics, allTopics);
-      byUser.set(userId, {
-        selectedTopics: normalized.selectedTopics,
-        selectedAllTopics: normalized.selectedAllTopics
-      });
-    }
-  }
-
-  return users.map((user) => {
-    const prefs = byUser.get(user.id) || { selectedTopics: [], selectedAllTopics: true };
-    const topics = prefs.selectedAllTopics ? [] : prefs.selectedTopics.filter((topic) => allTopics.includes(topic));
-    return {
-      ...user,
-      selected_topics: topics,
-      selected_all_topics: prefs.selectedAllTopics || topics.length === allTopics.length
-    };
-  });
-}
-
-function buildTopicPreferenceClusters(users, settings, allTopics) {
-  if (!users.length) return [];
-  const minUsersPerRoom = settings.clustering_min_users_per_room || 2;
-  const minRooms = settings.clustering_min_rooms || 2;
-  const capacityRooms = chooseRoomCount(users.length, minUsersPerRoom, minRooms);
-  if (!capacityRooms) return [];
-
-  // A "flexible" participant chose all topics (or none): they are happy in any room. Everyone else
-  // is "strict" — they chose a specific subset and should only ever be placed with the topics they
-  // actually picked.
-  const isFlexible = (user) =>
-    user.selected_all_topics ||
-    !Array.isArray(user.selected_topics) ||
-    user.selected_topics.length === 0 ||
-    user.selected_topics.length >= allTopics.length;
-  const strictUsers = users.filter((user) => !isFlexible(user));
-  const flexibleUsers = users.filter(isFlexible);
-
-  // Affinity groups: participants who selected the EXACT same set of topics belong together. This
-  // is the key to a clean split — people interested in the same topics share a room, and a room
-  // only ever covers topics its members actually chose (no more mixing unrelated interests).
-  const signatureOf = (user) => [...new Set(user.selected_topics)].sort().join('||');
-  const groupMap = new Map();
-  for (const user of strictUsers) {
-    const key = signatureOf(user);
-    if (!groupMap.has(key)) groupMap.set(key, { topics: [...new Set(user.selected_topics)].sort(), users: [] });
-    groupMap.get(key).users.push(user);
-  }
-  const affinityGroups = [...groupMap.values()].sort(
-    (a, b) => b.users.length - a.users.length || a.topics.join().localeCompare(b.topics.join())
-  );
-
-  const roomCount = Math.max(1, Math.min(capacityRooms, users.length));
-  const roomSizes = targetRoomSizes(users.length, roomCount);
-  const rooms = Array.from({ length: roomCount }, (_unused, index) => ({
-    users: [],
-    topics: new Set(),
-    targetSize: roomSizes[index] || minUsersPerRoom
-  }));
-  const capLeft = (room) => Math.max(0, room.targetSize - room.users.length);
-
-  // Place each affinity group whole, into the room that best matches its topics (and avoids
-  // dragging in foreign topics), preferring an empty room so distinct interests separate cleanly.
-  for (const group of affinityGroups) {
-    let bestIndex = 0;
-    let bestScore = -Infinity;
-    for (let i = 0; i < rooms.length; i += 1) {
-      const room = rooms[i];
-      const shared = [...room.topics].filter((topic) => group.topics.includes(topic)).length;
-      const foreign = [...room.topics].filter((topic) => !group.topics.includes(topic)).length;
-      const score = (room.users.length === 0 ? 20 : 0) + shared * 10 - foreign * 15 + capLeft(room);
-      if (score > bestScore) { bestScore = score; bestIndex = i; }
-    }
-    for (const user of group.users) rooms[bestIndex].users.push(user);
-    for (const topic of group.topics) rooms[bestIndex].topics.add(topic);
-  }
-
-  // Fill remaining capacity with flexible participants, emptiest room first.
-  for (const user of flexibleUsers) {
-    rooms.sort((a, b) => capLeft(b) - capLeft(a) || a.users.length - b.users.length);
-    rooms[0].users.push(user);
-    for (const topic of (Array.isArray(user.selected_topics) ? user.selected_topics : [])) rooms[0].topics.add(topic);
-  }
-
-  // Balance toward the admin's room count: move participants out of over-minimum rooms into any
-  // room still below the minimum size (including empty ones), so as many rooms as possible reach
-  // the minimum. This covers "everyone picked the same topic but the admin wants 2 rooms": that
-  // one large group is split across rooms (splitting same-topic participants is fine). A move
-  // prefers the donor participant whose topics best match the receiving room, to keep rooms
-  // coherent, and never drops a donor room below the minimum.
-  let balanceGuard = 0;
-  while (balanceGuard < 200) {
-    balanceGuard += 1;
-    const needy = rooms
-      .filter((room) => room.users.length < minUsersPerRoom)
-      .sort((a, b) => a.users.length - b.users.length)[0];
-    if (!needy) break;
-    const donor = rooms
-      .filter((room) => room !== needy && room.users.length > minUsersPerRoom)
-      .sort((a, b) => b.users.length - a.users.length)[0];
-    if (!donor) break;
-    let bestUserIndex = donor.users.length - 1;
-    let bestOverlap = -1;
-    for (let ui = 0; ui < donor.users.length; ui += 1) {
-      const overlap = (donor.users[ui].selected_topics || []).filter((topic) => needy.topics.has(topic)).length;
-      if (overlap > bestOverlap) { bestOverlap = overlap; bestUserIndex = ui; }
-    }
-    const [moved] = donor.users.splice(bestUserIndex, 1);
-    needy.users.push(moved);
-    donor.topics = new Set(donor.users.flatMap((user) => user.selected_topics || []));
-    for (const topic of (moved.selected_topics || [])) needy.topics.add(topic);
-  }
-
-  // Merge any room left below the minimum into the most topic-compatible remaining room.
-  let mergeGuard = 0;
-  while (rooms.length > 1
-    && rooms.some((room) => room.users.length > 0 && room.users.length < minUsersPerRoom)
-    && mergeGuard < 20) {
-    mergeGuard += 1;
-    const idx = rooms.findIndex((room) => room.users.length > 0 && room.users.length < minUsersPerRoom);
-    if (idx < 0) break;
-    const target = rooms
-      .map((room, i) => (i === idx ? null : { i, score: [...room.topics].filter((topic) => rooms[idx].topics.has(topic)).length * 4 + room.users.length }))
-      .filter(Boolean)
-      .sort((a, b) => b.score - a.score)[0];
-    if (!target) break;
-    const into = Math.min(target.i, idx);
-    const from = Math.max(target.i, idx);
-    for (const user of rooms[from].users) rooms[into].users.push(user);
-    for (const topic of rooms[from].topics) rooms[into].topics.add(topic);
-    rooms.splice(from, 1);
-  }
-
-  const finalRooms = rooms
-    .filter((room) => room.users.length > 0)
-    .map((room) => ({ users: room.users, topics: [...room.topics] }));
-
-  // Safety net: every admin topic must be decided somewhere. A topic that nobody selected (so no
-  // affinity group carries it) is attached to the most suitable room.
-  const uncoveredTopics = allTopics.filter((topic) => !finalRooms.some((room) => room.topics.includes(topic)));
-  for (const topic of uncoveredTopics) {
-    const target = finalRooms
-      .map((room, index) => ({
-        index,
-        score: (room.users.length < minUsersPerRoom ? 3 : 0) + room.topics.length + room.users.filter((user) => (user.selected_topics || []).includes(topic)).length
-      }))
-      .sort((a, b) => b.score - a.score)[0];
-    if (target) finalRooms[target.index].topics.push(topic);
-  }
-
-  return finalRooms;
-}
-
 function groupingRandom(seed) {
   if (!Number.isInteger(seed)) return Math.random;
   let state = seed >>> 0;
@@ -750,10 +547,10 @@ export async function clusterUsers(users, settings, { seed = getGroupingSeed() }
       ordered.forEach((user, index) => clusters[index % roomCount].push(user));
       return clusters.map((cluster) => ({ users: cluster, topics: [] }));
     }
-    const withSelections = loadTopicPreferenceSelections(users, allTopics);
-    return buildTopicPreferenceClusters(withSelections, settings, allTopics);
+    return requireTopicAllocation(users, settings, allTopics);
   }
 
+  discardPendingTopicAllocation();
   const roomCount = chooseRoomCount(users.length, minUsersPerRoom, settings.clustering_min_rooms);
   if (!roomCount) return [];
 
@@ -872,17 +669,7 @@ export async function createClusteredDiscussionRooms({ globalQuestion, preferenc
       const cluster = clusters[index];
       const clusterUsersList = Array.isArray(cluster?.users) ? cluster.users : cluster;
       const assignedTopics = isTopicPref ? (cluster?.topics || []) : null;
-      // A topic-preference clustering fallback can produce a room without an
-      // explicit topic list. Such a room must still be usable, so give it the
-      // full deliberation scope rather than creating a group with only the
-      // general question and no first topic to vote on.
-      const fallbackTopics = deliberationQs
-        .filter((q) => q.is_general_question !== 1)
-        .map((q) => q.topic)
-        .filter(Boolean);
-      const topicScope = isTopicPref && (!assignedTopics || assignedTopics.length === 0)
-        ? fallbackTopics
-        : assignedTopics;
+      const topicScope = assignedTopics;
       const filteredMemory = deliberationQs.filter(q => {
         if (q.is_general_question === 1) return true;
         if (!isTopicPref) return true;
@@ -1059,7 +846,7 @@ export async function createConvergenceDiscussionRoom({ globalQuestion, decision
   const simulationParticipantIds = getSimulationParticipantIds();
   const simulationParticipantSet = simulationParticipantIds === null ? null : new Set(simulationParticipantIds);
   const allUsers = db
-    .prepare('SELECT id, username, extracted_preferences FROM users WHERE is_admin = 0 ORDER BY username ASC')
+    .prepare('SELECT id, username, extracted_preferences FROM users WHERE is_admin = 0 AND excluded_at IS NULL ORDER BY username ASC')
     .all()
     .filter((user) => simulationParticipantSet === null || simulationParticipantSet.has(user.id));
   const decisionText = decisions
@@ -1078,7 +865,8 @@ export async function createConvergenceDiscussionRoom({ globalQuestion, decision
   const deliberationQs = db.prepare('SELECT topic, question_text, predefined_answers_json, is_general_question FROM gathering_questions ORDER BY is_general_question ASC, question_order ASC, id ASC').all();
   const groupRooms = db.prepare(`SELECT id, name, topic_memory_json FROM rooms WHERE room_type = 'group' AND decision_round = ?`).all(currentRound);
   const groupRoomIds = groupRooms.map((r) => r.id);
-  const initialMemory = deliberationQs.map(q => {
+  const omittedTopics = omittedAllocationTopics();
+  const initialMemory = deliberationQs.filter(q => q.is_general_question === 1 || !omittedTopics.includes(q.topic)).map(q => {
     const key = q.topic || q.question_text;
     const predefined = (() => {
       try {

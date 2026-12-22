@@ -1,3 +1,4 @@
+import { finalQuorum } from "./finalQuorum.js";
 import { db, ensureAdminsInRoom } from "../config/db.js";
 import {
   beginDecisionRun,
@@ -8,7 +9,7 @@ import { emitDecisionStatus, logAgentEvent } from "./agent2Service.js";
 import { getSimplifiedSettings } from './simplifiedSettingsService.js';
 import client from './llm.js';
 import { throwIfWorkCancelled } from './workContext.js';
-import {
+import { validateBallots,
   defaultFinalAnswers,
   validateSimplifiedTopics,
 } from "../../../shared/discussionSchema.mjs";
@@ -67,7 +68,14 @@ function updated(roomId) {
   ioRef?.to(`room:${roomId}`).emit("polls_updated", { roomId });
   emitDecisionStatus(ioRef);
 }
-function topicMemory(config, active, stage) {
+function remainingMinutes(deadline, now) {
+  return Math.ceil((deadline - now) / 600) / 100;
+}
+function skippedTopics(roomId) {
+  const room = db.prepare("SELECT topic_memory_json FROM rooms WHERE id = ?").get(roomId);
+  return new Set(JSON.parse(room.topic_memory_json || "[]").flatMap((entry, index) => entry.status === "skipped" ? [index] : []));
+}
+function topicMemory(config, active, stage, skipped = new Set()) {
   return config.deliberationQuestions.map((topic, index) => ({
     key: `simplified-topic-${index + 1}`,
     topic: topic.topic,
@@ -77,7 +85,7 @@ function topicMemory(config, active, stage) {
         topic.predefined_answers.map((item) => item.trim()).filter(Boolean),
       ),
     ],
-    status:
+    status: skipped.has(index) ? "skipped" :
       index < active || stage !== "discussing"
         ? "discussed"
         : index === active
@@ -98,7 +106,7 @@ function recordTopicStart(roomId, topic, now) {
     roomId,
   );
 }
-function announceTopic(session, now) {
+function announceTopic(session, now, remaining = null) {
   const topic = session.config.deliberationQuestions[session.topic_index];
   const options = [
     ...new Set(
@@ -107,11 +115,12 @@ function announceTopic(session, now) {
   ];
   message(
     session.room_id,
-    `**Topic ${session.topic_index + 1} of ${session.config.deliberationQuestions.length}: ${topic.topic}**\n\n${topic.question_text || topic.question}\n\nPossible outcomes to discuss:\n${options.map((option) => `- ${option}`).join("\n")}\n\nWe have ${topic.durationMinutes} minute${topic.durationMinutes === 1 ? "" : "s"} for this topic. These are discussion options, not a ballot; you may suggest alternatives. The final vote on the main question comes after all topics.`,
+    `**Topic ${session.topic_index + 1} of ${session.config.deliberationQuestions.length}: ${topic.topic}**\n\n${topic.question_text || topic.question}\n\nPossible outcomes to discuss:\n${options.map((option) => `- ${option}`).join("\n")}\n\nWe have ${remaining || topic.durationMinutes} minute${(remaining || topic.durationMinutes) === 1 ? "" : "s"} for this topic. These are discussion options, not a ballot; you may suggest alternatives. The final vote on the main question comes after all topics.`,
     now,
   );
 }
 export function startSimplifiedCime(config, io) {
+  validateBallots(config);
   validateSimplifiedTopics(config);
   if (!config.globalQuestion?.trim() || !config.decisionContext?.trim())
     throw Object.assign(
@@ -171,7 +180,7 @@ export function startSimplifiedCime(config, io) {
         ).lastInsertRowid,
     );
     db.prepare(
-      "INSERT INTO room_members(user_id, room_id) SELECT id, ? FROM users WHERE is_admin = 0",
+      "INSERT INTO room_members(user_id, room_id) SELECT id, ? FROM users WHERE is_admin = 0 AND excluded_at IS NULL",
     ).run(id);
     ensureAdminsInRoom(id);
     recordTopicStart(id, saved.deliberationQuestions[0].topic, time);
@@ -218,7 +227,7 @@ export function startSimplifiedCime(config, io) {
   updated(roomId);
   return { ok: true, roomId, discussionType: "simplified" };
 }
-function openFinalVote(session, now) {
+function openFinalVote(session, now, observedAt, skipped) {
   const minutes = (session.config.simplifiedSettings || getSimplifiedSettings()).finalVoteMinutes;
   const deadline = iso(now + minutes * 60000);
   const pollId = Number(
@@ -234,21 +243,22 @@ function openFinalVote(session, now) {
       "INSERT INTO poll_options(poll_id, option_text) VALUES (?, ?)",
     ).run(pollId, option);
   db.prepare(
-    "UPDATE simplified_cime SET stage = 'final_vote', final_poll_id = ?, deadline_at = ? WHERE id = 1",
-  ).run(pollId, deadline);
+    "UPDATE simplified_cime SET stage = 'final_vote', final_poll_id = ?, deadline_at = ?, topic_index = ? WHERE id = 1",
+  ).run(pollId, deadline, session.config.deliberationQuestions.length - 1);
   recordTopicStart(session.room_id, "general-question", now);
   db.prepare(
     "UPDATE rooms SET timer_expires_at = ?, topic_memory_json = ? WHERE id = ?",
   ).run(
     deadline,
     JSON.stringify(
-      topicMemory(session.config, session.topic_index, "final_vote"),
+      topicMemory(session.config, session.topic_index, "final_vote", skipped),
     ),
     session.room_id,
   );
+  if (Date.parse(deadline) <= observedAt) return;
   message(
     session.room_id,
-    `All discussion topics have finished. The final vote on **${session.config.globalQuestion}** is now open for ${minutes} minutes. Choose your answer in the poll.`,
+    `All discussion topics have finished. The final vote on **${session.config.globalQuestion}** is now open for ${remainingMinutes(Date.parse(deadline), observedAt)} minutes. Choose your answer in the poll.${session.config.finalQuorumPercent ? ` A turnout of ${session.config.finalQuorumPercent}% is required for a decision.` : ""}`,
     now,
   );
 }
@@ -283,13 +293,16 @@ export function resolveSimplifiedFinalVote(pollId, roomId, now = Date.now()) {
     .all(pollId);
   const topVotes = Math.max(0, ...counts.map((item) => item.votes));
   const leaders = counts.filter((item) => item.votes === topVotes);
-  const outcome =
-    topVotes === 0
+  const quorum = finalQuorum(session.config.finalQuorumPercent, eligible, voters);
+  const outcome = !quorum.met
+    ? (voters ? "" : "No votes were cast. ") + quorum.message
+    : topVotes === 0
       ? "No votes were cast."
       : leaders.length > 1
         ? `Tie between ${leaders.map((item) => `"${item.option_text}"`).join(" and ")} with ${topVotes} vote${topVotes === 1 ? "" : "s"} each. No option won.`
         : `"${leaders[0].option_text}" received the most votes (${topVotes}).`;
-  const report = `# Final discussion report\n\n## Main question\n${session.config.globalQuestion}\n\n## Outcome\n${outcome}\n\n## Final vote\n${counts.map((item) => `- ${item.option_text}: ${item.votes}`).join("\n")}\n\n${voters} of ${eligible} participants voted.\n\n## Topics discussed\n${session.config.deliberationQuestions.map((topic, index) => `${index + 1}. ${topic.topic} (${topic.durationMinutes} minutes)`).join("\n")}\n\nImplementation options were discussed without topic votes. No collective implementation decisions were taken.`;
+  const skipped = skippedTopics(roomId);
+  const report = `# Final discussion report\n\n## Main question\n${session.config.globalQuestion}\n\n## Outcome\n${outcome}\n\n## Final vote\n${counts.map((item) => `- ${item.option_text}: ${item.votes}`).join("\n")}\n\n${voters} of ${eligible} participants voted.${quorum.met && quorum.message ? " " + quorum.message : ""}\n\n## Topics discussed\n${session.config.deliberationQuestions.map((topic, index) => `${index + 1}. ${topic.topic} (${topic.durationMinutes} minute${topic.durationMinutes === 1 ? "" : "s"})${skipped.has(index) ? " — skipped during outage" : ""}`).join("\n")}\n\nThere were no topic votes. No collective implementation decisions were taken.`;
   db.transaction(() => {
     db.prepare(
       "UPDATE polls SET is_closed = 1, show_results = 1, closed_at = ? WHERE id = ?",
@@ -306,7 +319,7 @@ export function resolveSimplifiedFinalVote(pollId, roomId, now = Date.now()) {
   })();
   message(
     roomId,
-    "The final vote is complete. Thank you for taking part. Please continue to the post-experiment survey if one is available.",
+    `${outcome} The final vote is complete. Thank you for taking part. Please continue to the post-experiment survey if one is available.`,
     now,
   );
   updated(roomId);
@@ -322,37 +335,40 @@ export function advanceSimplifiedCime(now = Date.now()) {
       session.room_id,
       now,
     );
-  if (new Date(session.deadline_at).getTime() > now) return;
+  // Advance from the persisted deadline, even when several windows elapsed
+  // while the worker was offline. Announce only a still-live window.
+  let start = Date.parse(session.deadline_at);
+  if (start > now) return;
+  const topics = session.config.deliberationQuestions;
+  let index = session.topic_index + 1;
+  const skipped = skippedTopics(session.room_id);
+  while (index < topics.length) {
+    const end = start + topics[index].durationMinutes * 60000;
+    if (end > now) break;
+    skipped.add(index++);
+    start = end;
+  }
   db.transaction(() => {
-    const index = session.topic_index + 1;
-    if (index === session.config.deliberationQuestions.length)
-      openFinalVote(session, now);
-    else {
-      const deadline = iso(
-        now +
-          session.config.deliberationQuestions[index].durationMinutes * 60000,
-      );
-      db.prepare(
-        "UPDATE simplified_cime SET topic_index = ?, topic_started_at = ?, deadline_at = ? WHERE id = 1",
-      ).run(index, iso(now), deadline);
-      db.prepare(
-        "UPDATE system_state SET active_topic_index = ? WHERE id = 1",
-      ).run(index);
-      recordTopicStart(
-        session.room_id,
-        session.config.deliberationQuestions[index].topic,
-        now,
-      );
-      db.prepare(
-        "UPDATE rooms SET timer_expires_at = ?, topic_memory_json = ? WHERE id = ?",
-      ).run(
-        deadline,
-        JSON.stringify(topicMemory(session.config, index, "discussing")),
-        session.room_id,
-      );
-      announceTopic({ ...session, topic_index: index }, now);
+    if (index === topics.length) {
+      openFinalVote(session, start, now, skipped);
+      return;
     }
+    const end = start + topics[index].durationMinutes * 60000;
+    db.prepare(
+      "UPDATE simplified_cime SET topic_index = ?, topic_started_at = ?, deadline_at = ? WHERE id = 1",
+    ).run(index, iso(start), iso(end));
+    db.prepare("UPDATE system_state SET active_topic_index = ? WHERE id = 1").run(index);
+    recordTopicStart(session.room_id, topics[index].topic, start);
+    db.prepare(
+      "UPDATE rooms SET timer_expires_at = ?, topic_memory_json = ? WHERE id = ?",
+    ).run(iso(end), JSON.stringify(topicMemory(session.config, index, "discussing", skipped)), session.room_id);
+    announceTopic({ ...session, topic_index: index }, now, remainingMinutes(end, now));
   })();
+  if (index === topics.length) {
+    const vote = getSimplifiedSession(session.room_id);
+    if (Date.parse(vote.deadline_at) <= now)
+      return resolveSimplifiedFinalVote(vote.final_poll_id, session.room_id, now);
+  }
   updated(session.room_id);
 }
 export function simplifiedRuntimeInstruction(roomId) {

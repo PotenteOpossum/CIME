@@ -5,6 +5,7 @@ export default defineConfig(({ mode }) => {
   const config = loadEnv(mode, process.cwd(), "VITE_");
   return {
     plugins: [react()],
+    resolve: { dedupe: ['react', 'react-dom'] },
     base: config.VITE_BASE_PATH || "/",
     server: {
       fs: { allow: ['.', '../shared'] },

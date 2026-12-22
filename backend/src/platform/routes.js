@@ -81,12 +81,12 @@ export function platformRoutes(
   router.get("/runs/:id", authenticate, async (req, res) => {
     let run = await getOwned(req);
     const state = await manager.call(run, "/state");
-    if (run.status === "active" && state.phase === "completed") {
-      await store.query("UPDATE runs SET status = 'completed' WHERE id = ?", [
-        run.id,
+    if (run.status === "active" && ["completed", "interrupted"].includes(state.phase)) {
+      await store.query("UPDATE runs SET status = ? WHERE id = ?", [
+        state.phase, run.id,
       ]);
-      run.status = "completed";
-      manager.workers.get(run.id).run.status = "completed";
+      run.status = state.phase;
+      manager.workers.get(run.id).run.status = state.phase;
     }
     res.json({ run: serialize(run), ...state });
   });
@@ -145,7 +145,7 @@ export function platformRoutes(
       const limit = req.body.participant_limit ?? run.participant_limit;
       if (
         !Number.isInteger(limit) ||
-        limit < Math.max(1, state.participants.length) ||
+        limit < Math.max(1, state.participants.filter(person => !person.excluded_at).length) ||
         limit > Number(process.env.MAX_PARTICIPANTS_PER_RUN || 500)
       )
         throw fail(400, "Invalid participant limit");
@@ -408,6 +408,27 @@ export function platformRoutes(
         archived ? "run_archived" : "run_restored",
       );
       res.json({ run: serialize(await getOwned(req)) });
+    }),
+  );
+  router.post("/runs/:id/participants/:userId/exclude", authenticate, (req, res) =>
+    service.exclusive(req.params.id, async () => {
+      const run = await getOwned(req);
+      const userId = Number(req.params.userId);
+      if (!Number.isSafeInteger(userId) || userId < 1) throw fail(400, "Invalid participant");
+      if (run.archived || !(fresh(run) || run.status === "active"))
+        throw fail(409, "This run no longer accepts exclusions.");
+      const result = await manager.call(run, "/exclude-user", {
+        method: "POST",
+        body: { userId, phase: fresh(run) ? "idle" : "gathering" },
+      });
+      onParticipantRevoke?.(run.id, { userId });
+      if (result.interrupted) {
+        await store.query("UPDATE runs SET status = 'interrupted', admission_open = 0 WHERE id = ?", [run.id]);
+        const worker = manager.workers.get(run.id);
+        if (worker) worker.run.status = "interrupted";
+      }
+      await service.audit(req.account.id, run.id, "participant_excluded");
+      res.json(result);
     }),
   );
   router.post(

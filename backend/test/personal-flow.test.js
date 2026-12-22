@@ -57,7 +57,9 @@ const onlyPoll = (id) => {
 };
 async function vote(user, poll, label) {
   const option = db
-    .prepare("SELECT id, option_text FROM poll_options WHERE poll_id = ? ORDER BY id")
+    .prepare(
+      "SELECT id, option_text FROM poll_options WHERE poll_id = ? ORDER BY id",
+    )
     .all(poll.id)
     .find((candidate) => candidate.option_text === label);
   assert.ok(option, label);
@@ -185,6 +187,18 @@ test("personal interview, inactivity ballots, routing and recovery remain sequen
   await flow.handleExpiredPersonalRoom({ id: fallback.roomId });
   assert.equal(onlyPoll(fallback.roomId).suggestion, "exceptions");
   const firstId = onlyPoll(fallback.roomId).id;
+  db.prepare("UPDATE polls SET expires_at = ? WHERE id = ?").run(past, firstId);
+  await flow.resolvePoll(firstId, fallback.roomId);
+  assert.equal(
+    db.prepare("SELECT expires_at FROM polls WHERE id = ?").get(firstId)
+      .expires_at,
+    null,
+  );
+  assert.ok(
+    db
+      .prepare("SELECT 1 FROM room_members WHERE room_id=? AND user_id=?")
+      .get(fallback.roomId, fallback.id),
+  );
   await flow.handleExpiredPersonalRoom({ id: fallback.roomId });
   await flow.checkPersonalRoom(fallback.roomId, fallback.id);
   assert.equal(onlyPoll(fallback.roomId).id, firstId);
@@ -281,7 +295,9 @@ test("personal interview, inactivity ballots, routing and recovery remain sequen
     ).lastInsertRowid,
   );
   const futureOption = db
-    .prepare("SELECT id, option_text FROM poll_options WHERE poll_id = ? ORDER BY id")
+    .prepare(
+      "SELECT id, option_text FROM poll_options WHERE poll_id = ? ORDER BY id",
+    )
     .all(legacy[1])
     .find((option) => option.option_text === "Municipal tax");
   db.prepare(

@@ -1,3 +1,5 @@
+import { finalQuorum } from './finalQuorum.js';
+import { markTopicAllocationPublished, omittedAllocationTopics } from './topicAllocationService.js';
 import { completedSwipeVoterCount, distinctWriteIns, findOptionByLabel, mostCommonWriteIn, otherWriteInTallies, recentBotMessageExists, replaceMessagesStartingWith, writeInTalliesByTrimmedText } from './encryptedQueries.js';
 import { env } from '../config/env.js';
 import { db } from '../config/db.js';
@@ -5,6 +7,7 @@ import {
   appendDisagreementNudge,
   createConvergenceDiscussionRoom,
   createClusteredDiscussionRooms,
+  clusterUsers,
   emitDecisionStatus,
   logAgentEvent,
   getSimulationParticipantIds
@@ -447,7 +450,7 @@ export async function finalizeContinuousReview(pollId, roomId) {
   // A delayed review callback must never resurrect a topic after the room moved on. This can
   // happen when a recovery sweep opens a newer round before the old one-minute review fires.
   if (!room || room.is_active !== 1 || room.collection_complete === 1
-      || String(currentEntry?.status || '').toLowerCase() === 'resolved' || newerTopicPoll) {
+      || ['resolved', 'unresolved'].includes(String(currentEntry?.status || '').toLowerCase()) || newerTopicPoll) {
     db.prepare(`
       UPDATE polls
       SET transitioned_to_poll_id = -1,
@@ -463,6 +466,14 @@ export async function finalizeContinuousReview(pollId, roomId) {
     try { return JSON.parse(poll.timeout_snapshot_json || '[]'); } catch { return []; }
   })();
   const rankingOptions = getContinuousRankingOptions(pollId, snapshot);
+  if (currentEntry?.all_swiped_no && rankingOptions.length < 2) {
+    await finishWithoutAgreement(poll, roomId,
+      rankingOptions.length ? 'insufficient_alternatives' : 'all_rejected',
+      rankingOptions.length
+        ? 'Everyone rejected the original choices and the only alternative did not reach agreement.'
+        : 'Everyone rejected all choices and nobody proposed an alternative.');
+    return null;
+  }
   // An all-zero swipe can leave live voting with only the Other control.
   // Ranking still needs substantive choices; recover the configured answers
   // rather than ranking Other or restarting another swipe/live cycle.
@@ -471,6 +482,10 @@ export async function finalizeContinuousReview(pollId, roomId) {
       if (!rankingOptions.some((value) => normalizeTopicKey(value) === normalizeTopicKey(option))) rankingOptions.push(option);
       if (rankingOptions.length >= 2) break;
     }
+  }
+  if (rankingOptions.length < 2) {
+    await finishWithoutAgreement(poll, roomId, 'insufficient_options', 'Too few choices remained for a ranking.');
+    return null;
   }
   const memory = parseRoomMemory(db.prepare('SELECT topic_memory_json FROM rooms WHERE id = ?').get(roomId));
   const key = poll.suggestion || poll.question;
@@ -483,16 +498,9 @@ export async function finalizeContinuousReview(pollId, roomId) {
     db.prepare('UPDATE rooms SET topic_memory_json = ? WHERE id = ?').run(JSON.stringify(memory), roomId);
   }
   if (claimPollAnnouncement(pollId, 'ranking-open')) {
-    createBotMessage(roomId, rankingOptions.length > 0
-      ? `Live voting has ended. The final ranking vote is opening now${snapshot.some((o) => o.votes > 0) ? `; current support was ${snapshot.filter((o) => o.votes > 0).slice(0, getDecisionSettings().maximum_visible_options || 8).map((o) => `**${o.option_text}** (${o.votes})`).join(', ')}.` : '.'}`
-      : 'Live voting has ended without active votes. The final ranking vote is opening now using the predefined options.');
+    createBotMessage(roomId, 'The final ranking vote is opening now.');
   }
   const options = rankingOptions;
-  if (options.length < 2) {
-    db.prepare('UPDATE polls SET transitioned_to_poll_id = -1 WHERE id = ?').run(pollId);
-    createBotMessage(roomId, 'There were not enough valid options to open a ranking vote. The topic remains open for discussion.');
-    return null;
-  }
   const rankingPollId = createMandatoryPoll(
     roomId,
     poll.question,
@@ -571,9 +579,7 @@ async function resolveContinuousPoll(poll, roomId) {
       WHERE id = ? AND is_closed = 0
     `).run(closedAt, JSON.stringify(snapshot), reviewUntil, poll.id);
     if (update.changes !== 1) return false;
-    createBotMessage(roomId, roomDeadlinePassed
-      ? 'Live voting ended without agreement. The final ranking vote is starting now.'
-      : 'Live voting ended without agreement. The final ranking vote will start after a short review.');
+    createBotMessage(roomId, 'Live voting ended without agreement.');
     emitPollsUpdated(roomId);
     if (roomDeadlinePassed) await finalizeContinuousReview(poll.id, roomId);
     else scheduleContinuousReview(poll.id, roomId, reviewUntil);
@@ -999,23 +1005,10 @@ export async function reconcileClosedDiscussionRooms() {
     if (round > 1 && uniqueDecisions.size <= 1) {
       const decisionText = decisions[0]?.decision_text || 'the shared decision';
 
-      let yesVotes = 0;
-      let noVotes = 0;
-      const yesMatch = decisionText.match(/Yes:\s*(\d+)/i);
-      const noMatch = decisionText.match(/No:\s*(\d+)/i);
-      if (yesMatch) yesVotes = parseInt(yesMatch[1], 10);
-      if (noMatch) noVotes = parseInt(noMatch[1], 10);
-      // Only classify pass/reject/tie when the decision is actually a Yes/No tally; otherwise
-      // (e.g. a deployment with no general Yes/No question) report a neutral conclusion rather
-      // than always defaulting to "tie".
-      let outcome = 'was concluded.';
-      if (yesMatch || noMatch) {
-        if (yesVotes > noVotes) outcome = 'passed!';
-        else if (noVotes > yesVotes) outcome = 'was rejected!';
-        else outcome = 'ended in a tie!';
-      }
-
-      let passedText = `The proposal "${state.global_question}" ${outcome}`;
+      // Never infer a Yes/No result from formatted percentages or option labels.
+      const finalRoom = db.prepare('SELECT topic_memory_json FROM rooms WHERE id = ?').get(decisions[0].room_id);
+      const finalEntry = parseRoomMemory(finalRoom).find(item => item.is_general_question || item.key === 'general-question');
+      let passedText = finalEntry?.vote_outcome || `The vote on "${state.global_question}" has concluded.`;
       if (round >= 2) {
         passedText += "\n\nPlease wait for the generation of the final report and the closing of the room.";
       }
@@ -1206,7 +1199,7 @@ function getRequiredDeliberationQuestions() {
     .prepare(
       'SELECT id, topic, question_text, question_order, predefined_answers_json, is_general_question FROM gathering_questions WHERE is_general_question = 0 ORDER BY question_order ASC, id ASC'
     )
-    .all();
+    .all().filter((question) => !omittedAllocationTopics().includes(question.topic));
 }
 
 export function getAllDeliberationQuestions() {
@@ -1345,7 +1338,8 @@ export function getUnresolvedRoomMemoryTopics(roomId) {
     // `timed_out` means the discussion timer ended without a topic decision. It is
     // intentionally excluded here: the final general-question poll is the only
     // remaining action for that room.
-    return status !== 'resolved' && status !== 'timed_out';
+    // An unresolved result is final in this room. Collective review has its own memory.
+    return !['resolved', 'timed_out', 'unresolved'].includes(status);
   });
 }
 
@@ -1488,8 +1482,7 @@ async function captureSequentialAnswer(userId, latestMessageId, latestText, room
   // Natural LLM-driven gathering: for the deliberation questions, let a strong LLM run the turn.
   // It decides whether the message actually answers the current question and writes a human,
   // varied reply (acknowledge + ask next, or answer their question, or gracefully redirect an
-  // off-topic/abusive/gibberish message). Falls back to the deterministic path below if there is
-  // no LLM client or the call fails.
+  // off-topic/abusive/gibberish message). A failed call switches to structured questions.
   if (roomId && !nextQuestion.is_general_question && client) {
     const predefinedForTurn = parsePredefinedAnswers(nextQuestion);
     const nextAfter = getNextNonGeneralGatheringQuestionAfter(nextQuestion.id);
@@ -1501,6 +1494,14 @@ async function captureSequentialAnswer(userId, latestMessageId, latestText, room
       roomId
     });
 
+    const current = db.prepare('SELECT is_active, collection_complete, current_gathering_question_id, personal_poll_mode FROM rooms WHERE id = ?').get(roomId);
+    if (!current?.is_active || current.collection_complete || current.personal_poll_mode ||
+        current.current_gathering_question_id !== roomState.current_gathering_question_id) return;
+    if (!turn) {
+      startStructuredInterview(roomId);
+      personalRoomReplyActions.set(roomId, { suppressAutoReply: true, reason: 'structured_fallback' });
+      return;
+    }
     if (turn) {
       const nowStr = new Date().toISOString();
       if (turn.is_answer) {
@@ -2165,16 +2166,7 @@ function normalizePollOptions(roomId, options, pollType = 'plurality', isGlobalQ
 }
 
 export function generateDeterministicRoomStatus(roomId) {
-  const room = db.prepare('SELECT topic_memory_json FROM rooms WHERE id = ?').get(roomId);
-  const memory = parseRoomMemory(room);
-
-  const pending = memory.filter(m => String(m.status || '').toLowerCase() !== 'resolved');
-
-  let currentTopic = null;
-  if (pending.length > 0) {
-    currentTopic = pending.shift();
-  }
-
+  const currentTopic = getUnresolvedRoomMemoryTopics(roomId)[0];
   if (currentTopic) {
     const isGen = currentTopic.is_general_question ||
       currentTopic.key === 'general-question' ||
@@ -2193,7 +2185,7 @@ export function generateDeterministicRoomStatus(roomId) {
     }
     return `Discussing: ${label}`;
   } else {
-    return 'All topics resolved';
+    return 'Topic voting complete';
   }
 }
 
@@ -2263,6 +2255,11 @@ export function createMandatoryPoll(roomId, question, options, reason, suggestio
   const memory = parseRoomMemory(room);
   const normalizedKey = normalizeTopicKey(finalSuggestion || question);
   const entry = memory.find((item) => normalizeTopicKey(item.key || item.topic || item.question || item.suggestion || item.summary) === normalizedKey);
+  if (entry?.status === 'unresolved') return null;
+  // A chat-triggered poll must not restart live voting during its review window.
+  if (entry?.chain_stage === 'continuous' && pollType !== 'ranking' &&
+      db.prepare(`SELECT id FROM polls WHERE room_id = ? AND poll_type = 'continuous'
+        AND review_until IS NOT NULL AND transitioned_to_poll_id IS NULL`).get(roomId)) return null;
   let isGlobalQuestion = entry ? !!entry.is_general_question : false;
   if (!isGlobalQuestion && normalizeTopicKey(finalSuggestion) === 'general-question') {
     isGlobalQuestion = true;
@@ -2354,7 +2351,7 @@ export function createMandatoryPoll(roomId, question, options, reason, suggestio
     // Remove Keep discussing if it somehow got in
     finalOptions = finalOptions.filter(o => o.toLowerCase() !== 'keep discussing');
 
-    if (finalOptions.length < 3) {
+    if (finalOptions.length < 3 && !entry?.all_swiped_no) {
       // Query all distinct options from previous polls on this topic
       const topicKey = finalSuggestion || question;
       const previousOptions = [...new Set(db.prepare(`
@@ -2447,6 +2444,10 @@ export function createMandatoryPoll(roomId, question, options, reason, suggestio
       }
     }
   }
+  if (isGlobalQuestion && room?.room_type === 'convergence') {
+    const percent = finalQuorumPercent(room);
+    if (percent) createBotMessage(roomId, `At least ${percent}% of eligible participants must vote. Below that turnout the vote ends without a decision.`);
+  }
   localUpdateRoomStatusText(roomId, `Voting on: ${displayQuestion}`);
   return pollId;
   } finally {
@@ -2497,7 +2498,7 @@ async function expandDeliberationOptionsWithUserAnswers() {
     const customAnswers = db.prepare(`
       SELECT raw_answer_text
       FROM gathering_answers
-      WHERE question_id = ?
+      WHERE question_id = ? AND user_id IN (SELECT id FROM users WHERE excluded_at IS NULL)
         AND response_status = 'accepted'
         AND (matched_predefined_answer IS NULL OR matched_predefined_answer = '')
         AND TRIM(raw_answer_text) <> ''
@@ -2590,6 +2591,8 @@ function ensureInitialGroupSwipePoll(roomId, firstTopic) {
   return persisted.id;
 }
 
+export function groupingInProgress() { return isAdvancingToGroupPhase; }
+
 export async function maybeAdvanceToGroupPhase() {
   if (isAdvancingToGroupPhase) return;
   isAdvancingToGroupPhase = true;
@@ -2598,12 +2601,13 @@ export async function maybeAdvanceToGroupPhase() {
     const state = db.prepare('SELECT global_question, decision_context, general_description, current_phase FROM system_state WHERE id = 1').get();
     if (!state?.global_question || state.current_phase !== 'gathering') return;
 
-    // Use the canonical username-personal room record rather than room_members
-    // for the participant source. A timed-out personal poll may revoke the
-    // user's membership from that room, but the participant must still be
-    // routed into the group phase unless the user itself was explicitly
-    // removed from users (for example, a "No" openness decision).
+    // Legacy rooms may have lost membership on a personal poll timeout.
+    // Use the canonical room name and the explicit exclusion record.
     const simulationParticipantIds = getSimulationParticipantIds();
+    if (simulationParticipantIds === null && !db.prepare('SELECT 1 FROM users WHERE is_admin = 0 AND excluded_at IS NULL LIMIT 1').get()) {
+      interruptDecisionProcess(false, 'No eligible participants remain. The discussion ended without a decision.');
+      return;
+    }
     const participantScopeSql = simulationParticipantIds === null
       ? ''
       : simulationParticipantIds.length > 0
@@ -2615,7 +2619,7 @@ export async function maybeAdvanceToGroupPhase() {
       SELECT COUNT(DISTINCT u.id) AS c
       FROM users u
       JOIN rooms r ON r.name = u.username || '-personal'
-      WHERE u.is_admin = 0
+      WHERE u.is_admin = 0 AND u.excluded_at IS NULL
         AND r.room_type = 'personal'
         AND r.is_active = 1
         AND COALESCE(r.collection_complete, 0) = 0
@@ -2623,13 +2627,11 @@ export async function maybeAdvanceToGroupPhase() {
     `).get(...participantScopeParams)?.c || 0;
     if (openPersonal > 0) return;
 
-    await expandDeliberationOptionsWithUserAnswers();
-
     const preferences = db.prepare(`
       SELECT u.id, u.username, u.extracted_preferences
       FROM users u
       JOIN rooms r ON r.name = u.username || '-personal'
-      WHERE u.is_admin = 0
+      WHERE u.is_admin = 0 AND u.excluded_at IS NULL
         AND r.room_type = 'personal'
         AND r.collection_complete = 1
         ${participantScopeSql}
@@ -2637,6 +2639,8 @@ export async function maybeAdvanceToGroupPhase() {
     `).all(...participantScopeParams);
     let discussionRooms;
     try {
+      await clusterUsers(preferences, getDecisionSettings());
+      await expandDeliberationOptionsWithUserAnswers();
       discussionRooms = await createClusteredDiscussionRooms({
         globalQuestion: state.global_question,
         preferences,
@@ -2645,6 +2649,16 @@ export async function maybeAdvanceToGroupPhase() {
       });
       stagedRoomIds = discussionRooms.map((room) => room.roomId);
     } catch (clusterErr) {
+      if (clusterErr.code === 'TOPIC_REVIEW_REQUIRED') {
+        const banner = 'Your private chat is complete. The organiser is reviewing unselected topics before the groups open.';
+        const previous = db.prepare("SELECT collection_banner FROM rooms WHERE room_type = 'personal' AND collection_complete = 1 LIMIT 1").get();
+        if (previous?.collection_banner !== banner) {
+          db.prepare("UPDATE rooms SET collection_banner = ? WHERE room_type = 'personal' AND collection_complete = 1").run(banner);
+          ioRef?.emit('rooms_updated');
+        }
+        emitDecisionStatus(ioRef);
+        return;
+      }
       console.error('[maybeAdvanceToGroupPhase] Failed to create discussion rooms, staying in gathering phase:', clusterErr.message || clusterErr);
       logAgentEvent('agent1', 'Group phase failed', `Could not create discussion rooms: ${clusterErr.message || clusterErr}`);
       return; // Stay in gathering phase — don't transition
@@ -2744,6 +2758,7 @@ export async function maybeAdvanceToGroupPhase() {
     // asynchronous prompt generation or poll creation is still running.
     db.prepare(`UPDATE rooms SET is_active = 1 WHERE id IN (${groupPlaceholders})`).run(...stagedRoomIds);
     db.prepare('UPDATE system_state SET current_phase = ? WHERE id = 1').run('discussing');
+    markTopicAllocationPublished();
     db.prepare("UPDATE rooms SET is_active = 0 WHERE room_type = 'personal'").run();
     logAgentEvent('agent1', 'Started group discussion', `Introduced ${discussionRooms.length} discussion room${discussionRooms.length === 1 ? '' : 's'}.`);
     // Always emit so clients discover the new rooms and transition away from personal rooms
@@ -2767,8 +2782,12 @@ export async function checkPersonalRoom(roomId, userId) {
   if (personalRoomProgressLocks.has(roomId)) return false;
   personalRoomProgressLocks.add(roomId);
   try {
-    const room = db.prepare('SELECT collection_complete FROM rooms WHERE id = ?').get(roomId);
-    if (room?.collection_complete === 1) return false;
+    // An organizer can exclude a participant while a model request is pending.
+    const active = () => !!db.prepare(`
+      SELECT 1 FROM rooms r JOIN users u ON u.id = ?
+      WHERE r.id = ? AND r.is_active = 1 AND r.collection_complete = 0 AND u.excluded_at IS NULL
+    `).get(userId, roomId);
+    if (!active()) return false;
 
     const state = db.prepare('SELECT global_question, decision_context, general_description, current_phase FROM system_state WHERE id = 1').get();
     if (!state?.global_question || state.current_phase !== 'gathering') {
@@ -2820,6 +2839,7 @@ export async function checkPersonalRoom(roomId, userId) {
       // this on every 5s sweep would fire a real LLM call with no new information to react to.
       if (!prefPollExists) {
         const analysis = await evaluateEnoughInfo(state.global_question, state.decision_context || '', transcript, roomId, userId);
+        if (!active()) return false;
         db.prepare('UPDATE users SET extracted_preferences = ? WHERE id = ?').run(
           analysis.preference_summary || 'Preferences captured.',
           userId
@@ -2828,7 +2848,7 @@ export async function checkPersonalRoom(roomId, userId) {
         const deliberationTopics = db.prepare('SELECT topic FROM gathering_questions WHERE is_general_question = 0 ORDER BY question_order ASC, id ASC').all().map(t => t.topic);
         const prefOptions = [...deliberationTopics, 'All topics'];
 
-        createBotMessage(roomId, "Thank you for expressing your opinions on the deliberation questions. Before we ask the final question, please tell us which topics you are most interested in discussing.");
+        createBotMessage(roomId, "Thank you for expressing your opinions on the deliberation questions. Before we ask the final question, please tell us which topics you are most interested in discussing. Choose All topics if you are flexible. You may then be assigned to any topic.");
         createMandatoryPoll(
           roomId,
           expectedPrefQuestion,
@@ -2867,6 +2887,7 @@ export async function checkPersonalRoom(roomId, userId) {
         if (latestHumanMessage && currentQuestion) await captureSequentialAnswer(userId, latestHumanMessage.id, latestHumanMessage.text, roomId, currentQuestion);
 
         const analysis = await evaluateEnoughInfo(state.global_question, state.decision_context || '', transcript, roomId, userId);
+        if (!active()) return false;
         if (!analysis.enough_info) return false;
 
         db.prepare('UPDATE users SET extracted_preferences = ? WHERE id = ?').run(
@@ -2940,7 +2961,7 @@ export async function forceCloseOpenPersonalChats(reason = 'Admin requested clos
       FROM rooms r
       JOIN room_members rm ON rm.room_id = r.id
       JOIN users u ON u.id = rm.user_id
-      WHERE u.is_admin = 0
+      WHERE u.is_admin = 0 AND u.excluded_at IS NULL
         AND r.room_type = 'personal'
         AND r.name = u.username || '-personal'
         AND r.is_active = 1
@@ -2980,16 +3001,23 @@ function schedulePollResolution(pollId, roomId, expiresAt) {
   pollTimers.set(pollId, timer);
 }
 
+export function startStructuredInterview(roomId) {
+  const userId = getPrimaryPersonalUserId(roomId);
+  if (!userId) return;
+  db.prepare('UPDATE rooms SET timer_expires_at = NULL, personal_poll_mode = 1 WHERE id = ?').run(roomId);
+  logAgentEvent('agent2', 'Structured interview fallback', 'Using structured questions in personal room ' + roomId);
+  createBotMessage(roomId, 'The AI interviewer is unavailable. Please answer the structured questions one at a time using the polls.');
+  openNextPersonalFallbackPoll(roomId, userId);
+}
+
 function openNextPersonalFallbackPoll(roomId, userId) {
   const answered = getAnsweredQuestionIds(userId);
   const next = getRequiredDeliberationQuestions().find((question) => !answered.has(question.id));
   if (!next) return null;
-  const expiresAt = new Date(Date.now() + (getDecisionSettings().poll_timer_minutes || 2) * 60000).toISOString();
   db.prepare('UPDATE rooms SET current_gathering_question_id = ?, gathering_retry_count = 0 WHERE id = ?').run(next.id, roomId);
   const queued = db.prepare("SELECT id FROM polls WHERE room_id = ? AND question = ? AND closed_reason = 'personal_poll_queued' ORDER BY id ASC LIMIT 1").get(roomId, next.question_text);
   if (queued) {
-    db.prepare("UPDATE polls SET is_closed = 0, closed_at = NULL, closed_reason = '', expires_at = ? WHERE id = ?").run(expiresAt, queued.id);
-    schedulePollResolution(queued.id, roomId, expiresAt);
+    db.prepare("UPDATE polls SET is_closed = 0, closed_at = NULL, closed_reason = '', expires_at = NULL WHERE id = ?").run(queued.id);
     setTimeout(() => resolvePoll(queued.id, roomId).catch(console.error), 0);
     emitPollsUpdated(roomId);
     return queued.id;
@@ -2998,7 +3026,7 @@ function openNextPersonalFallbackPoll(roomId, userId) {
   return createMandatoryPoll(roomId, next.question_text,
     options.length >= 2 ? options : ['I have no preference', 'Other'],
     'Personal interview fallback: answer the current question before continuing.',
-    next.topic, null, true, 'plurality', 'none', expiresAt);
+    next.topic, null, true, 'plurality', 'none');
 }
 
 export function repairPersonalPollSequence(roomId) {
@@ -3211,9 +3239,7 @@ export function getAccumulatedDecisions(roomId) {
       const threshold = settings.poll_approval_threshold || 1;
       const allMembersVoted = memberCount > 0 && votesCount >= memberCount;
       let isAgreed = false;
-      if (poll.poll_type === 'ranking') {
-        isAgreed = true;
-      } else if (poll.poll_type === 'swipe') {
+      if (['ranking', 'swipe', 'continuous'].includes(poll.poll_type)) {
         isAgreed = poll.has_consensus === 1;
       } else if (allMembersVoted) {
         if (threshold === 3) isAgreed = top.votes === votesCount;
@@ -3230,12 +3256,8 @@ export function getAccumulatedDecisions(roomId) {
           }
         }
         
-        const finalLowerOpt = text.toLowerCase();
-        if (poll.suggestion && (finalLowerOpt === 'yes' || finalLowerOpt.startsWith('yes,') || finalLowerOpt.startsWith('yes '))) {
-          text = poll.suggestion;
-        }
         const lowerText = text.toLowerCase();
-        if (lowerText !== 'keep discussing' && lowerText !== 'other' && lowerText !== 'yes' && lowerText !== 'no' && !lowerText.includes('reopen') && !lowerText.includes('keep current')) {
+        if (lowerText !== 'keep discussing' && lowerText !== 'other') {
           agreedOptions.push(text);
         }
       }
@@ -3290,7 +3312,7 @@ async function clusterOptionsWithLLM(roomId, topic, question, votedOptions, cust
 }
 
 export function createTopicPoll(roomId, activeTopic) {
-  if (!activeTopic) return;
+  if (!activeTopic || activeTopic.status === 'unresolved') return;
   const isGen = activeTopic.is_general_question ||
     activeTopic.suggestion === 'general-question' ||
     activeTopic.key === 'general-question';
@@ -3321,14 +3343,36 @@ export function createTopicPoll(roomId, activeTopic) {
   }
 
   const suggestionKey = activeTopic.suggestion || activeTopic.key;
-  createMandatoryPoll(roomId, pQuestion, pOptions, 'Automatic topic transition poll.', suggestionKey, activeTopic.replaces_decided_option, true, pType, pType === 'ranking' ? 'ranking' : 'none');
-  
+  const created = createMandatoryPoll(roomId, pQuestion, pOptions, 'Automatic topic transition poll.', suggestionKey, activeTopic.replaces_decided_option, true, pType, pType === 'ranking' ? 'ranking' : 'none');
+  if (!created) return;
+
   if (ioRef) {
     ioRef.to(`room:${roomId}`).emit('polls_updated', { roomId });
   }
   createBotMessage(roomId, renderTemplate('agent3-templates.md#Mandatory Poll Created Message', {
     minutes: getEffectivePollTimerMinutes(roomId, isGen)
   }));
+}
+
+async function finishWithoutAgreement(poll, roomId, code, reason) {
+  const key = poll.suggestion || poll.question;
+  const room = db.prepare('SELECT room_type FROM rooms WHERE id = ?').get(roomId);
+  const summary = `Unresolved — no agreement. ${reason}`;
+  db.transaction(() => {
+    db.prepare(`UPDATE polls SET has_consensus = 0, chain_stage = 'none', closed_reason = ?,
+      transitioned_to_poll_id = CASE WHEN poll_type = 'continuous' THEN -1 ELSE transitioned_to_poll_id END
+      WHERE id = ?`).run(code, poll.id);
+    upsertRoomMemoryEntry(roomId, key, {
+      status: 'unresolved', decision: null, summary, unresolved_reason: code,
+      chain_stage: null, poll_id: poll.id, poll_type: poll.poll_type
+    });
+  })();
+  const next = room.room_type === 'group'
+    ? 'We will revisit this topic during collective review.'
+    : 'This topic will be listed as unresolved in the final report.';
+  createBotMessage(roomId, `**${key}** — ${summary} ${next}`);
+  emitPollsUpdated(roomId);
+  await handleTopicTransition(roomId, null);
 }
 
 async function handleTopicTransition(roomId, decisionText) {
@@ -3375,10 +3419,13 @@ async function handleTopicTransition(roomId, decisionText) {
         ? agreedList.map(item => `• ${item}`).join('\n')
         : '• None';
       
-      const recapMsg = `We've worked through each discussion topic. Here's what you've decided:\n${agreedText}\n\nTake a moment to review these choices and discuss any final thoughts. Then we'll vote on the main question:\n\n${questionText}`;
+      const unfinished = parseRoomMemory(db.prepare('SELECT topic_memory_json FROM rooms WHERE id = ?').get(roomId))
+        .filter(item => item.status === 'unresolved').map(item => item.question || item.key);
+      const unresolvedText = unfinished.length ? `\n\nUnresolved topics:\n• ${unfinished.join('\n• ')}` : '';
+      const recapMsg = `We've worked through each discussion topic. Here's what you've decided:\n${agreedText}${unresolvedText}\n\nTake a moment to review these choices and discuss any final thoughts. Then we'll vote on the main question:\n\n${questionText}`;
       createBotMessage(roomId, recapMsg);
     } else {
-      createBotMessage(roomId, `That topic is settled. Next, let's talk about this question:\n\n${questionText}`);
+      createBotMessage(roomId, `Next, let's talk about this question:\n\n${questionText}`);
     }
 
     localUpdateRoomStatusText(roomId, null, existingAgreed);
@@ -3407,7 +3454,32 @@ async function handleTopicTransition(roomId, decisionText) {
   }
 
   const cumulativeDecision = getAccumulatedDecisions(roomId).join(', ');
-  completeDecision(roomId, cumulativeDecision, 'Consensus reached on all topics');
+  completeDecision(roomId, cumulativeDecision || 'No agreement', 'Topic voting completed', !decisionText);
+}
+
+function finalQuorumPercent(room) {
+  if (room.room_type !== 'convergence') return 0;
+  return db.prepare('SELECT final_quorum_percent FROM system_state WHERE id = 1').get().final_quorum_percent;
+}
+
+export function describeFinalVote(rows, eligible, percent = 0) {
+  const count = row => Number(row.votes);
+  const total = rows.reduce((sum, row) => sum + count(row), 0);
+  const high = Math.max(0, ...rows.map(count));
+  const leaders = rows.filter(row => count(row) === high);
+  const quorum = finalQuorum(percent, eligible, total);
+  const unique = quorum.met && high > 0 && leaders.length === 1;
+  const binary = rows.length === 2 && ['yes', 'no'].every(label =>
+    rows.some(row => row.option_text.trim().toLowerCase() === label));
+  let outcome = 'No votes recorded.';
+  if (!quorum.met) outcome = quorum.message;
+  else if (total && !unique) outcome = `Tie between ${leaders.map(row => row.option_text).join(' and ')}. No option won.`;
+  else if (unique && binary) outcome = leaders[0].option_text.trim().toLowerCase() === 'yes'
+    ? 'The proposal passed.' : 'The proposal was rejected.';
+  else if (unique) outcome = `“${leaders[0].option_text}” received the most votes.`;
+  const shares = rows.map(row => `${row.option_text}: ${total ? Math.round(count(row) * 100 / total) : 0}% (${count(row)})`);
+  if (quorum.met && quorum.message) outcome += ' ' + quorum.message;
+  return { unique, outcome, quorum, summary: `${shares.join(', ')}. ${total} of ${eligible} participants voted. ${outcome}` };
 }
 
 export async function resolvePoll(pollId, roomId) {
@@ -3465,6 +3537,14 @@ export async function resolvePoll(pollId, roomId) {
   if (poll.poll_type === 'continuous') {
     return resolveContinuousPoll(poll, roomId);
   }
+  // Only an explicit organizer action excludes an interview dropout.
+  // Keep the ballot available to reconnecting participants, including legacy timers.
+  if (roomInfo?.room_type === 'personal' && poll.mandatory && !votesCount) {
+    if (!expired) return;
+    db.prepare('UPDATE polls SET expires_at = NULL WHERE id = ?').run(pollId);
+    emitPollsUpdated(roomId);
+    return;
+  }
   if (!expired && votesCount < memberCount) return;
 
   db.prepare('UPDATE polls SET is_closed = 1, closed_at = ? WHERE id = ?').run(nowIso(), pollId);
@@ -3480,6 +3560,10 @@ export async function resolvePoll(pollId, roomId) {
   const memory = parseRoomMemory(room);
   const normalizedKey = normalizeTopicKey(poll.suggestion || poll.question);
   const entry = memory.find((item) => normalizeTopicKey(item.key || item.topic || item.question || item.suggestion || item.summary) === normalizedKey);
+  if (entry?.status === 'unresolved') {
+    db.prepare("UPDATE polls SET has_consensus = 0, closed_reason = 'topic_already_finished' WHERE id = ?").run(pollId);
+    return;
+  }
   let isGlobalQuestion = entry ? !!entry.is_general_question : false;
   if (!isGlobalQuestion && normalizeTopicKey(poll.suggestion) === 'general-question') {
     isGlobalQuestion = true;
@@ -3590,56 +3674,6 @@ export async function resolvePoll(pollId, roomId) {
       }
       const next = getNextNonGeneralGatheringQuestionAfter(gatheringQuestion.id);
       db.prepare('UPDATE rooms SET current_gathering_question_id = ?, gathering_retry_count = 0 WHERE id = ?').run(next?.id || null, roomId);
-    }
-
-    const nonVoters = db
-      .prepare(
-        `
-        SELECT u.id, u.username
-        FROM room_members rm
-        JOIN users u ON u.id = rm.user_id
-        WHERE rm.room_id = ?
-          AND u.is_admin = 0
-          AND NOT EXISTS (
-            SELECT 1
-            FROM poll_votes pv
-            WHERE pv.poll_id = ?
-              AND pv.user_id = u.id
-          )
-      `
-      )
-      .all(roomId, pollId);
-    if (nonVoters.length > 0) {
-      const deleteMember = db.prepare('DELETE FROM room_members WHERE room_id = ? AND user_id = ?');
-      for (const voter of nonVoters) {
-        deleteMember.run(roomId, voter.id);
-        if (ioRef) ioRef.to(`user:${voter.id}`).emit('membership_revoked', { roomId });
-      }
-      logAgentEvent('agent3', 'Excluded inactive user from personal poll', `Room ${roomId}: removed ${nonVoters.map((voter) => voter.username).join(', ')}`);
-
-      // A personal room normally has one non-admin participant. If that participant
-      // did not vote before a mandatory poll expired, the old code removed the
-      // membership and then called checkPersonalRoom with no user ID. That could
-      // never complete the room, leaving collection_complete at 0 forever.
-      const remainingParticipant = db
-        .prepare(
-          `
-          SELECT 1
-          FROM room_members rm
-          JOIN users u ON u.id = rm.user_id
-          WHERE rm.room_id = ? AND u.is_admin = 0
-          LIMIT 1
-        `
-        )
-        .get(roomId);
-      if (!remainingParticipant) {
-        db.prepare("UPDATE rooms SET collection_complete = 1, collection_banner = 'Quality Agent has enough information and is waiting for the other participants.' WHERE id = ?").run(roomId);
-        createBotMessage(roomId, renderTemplate('agent3-templates.md#Personal Complete Message'));
-        emitRoomUpdated(roomId, true);
-        emitDecisionStatus(ioRef);
-        await maybeAdvanceToGroupPhase();
-        return;
-      }
     }
 
     const generalQuestionRow = getGeneralQuestionRow();
@@ -3754,48 +3788,29 @@ export async function resolvePoll(pollId, roomId) {
       return;
     }
 
-    // A ranking round with no votes is the final stage of the chain — leaving it disputed would
-    // leave the topic unresolved (and could loop). Instead, approve the option that was leading
-    // going into the ranking. The ranking's options are created leader-first from the live-vote
-    // snapshot, so the first option (lowest id) is that leader.
     if (poll.poll_type === 'ranking') {
-      const firstOption = db.prepare('SELECT option_text FROM poll_options WHERE poll_id = ? ORDER BY id ASC LIMIT 1').get(pollId);
-      const decisionText = firstOption?.option_text
-        || (Array.isArray(entry?.options) ? entry.options[0] : null)
-        || 'the leading option';
-      db.prepare("UPDATE polls SET has_consensus = 1, chain_stage = 'none' WHERE id = ?").run(pollId);
-      upsertRoomMemoryEntry(roomId, poll.suggestion || poll.question, {
-        ...entry,
-        status: 'resolved',
-        decision: decisionText,
-        summary: `No ranking votes were cast; defaulted to the leading option: ${decisionText}`,
-        chain_stage: null,
-        poll_id: pollId,
-        updated_at: nowIso()
-      });
-      createBotMessage(roomId, `No ranking votes were cast, so the topic defaults to the option that was leading: **${decisionText}** for "${poll.suggestion || poll.question}".`);
-      localUpdateRoomStatusText(roomId, 'Agreed on: ' + decisionText);
-      emitDecisionStatus(ioRef);
-      await handleTopicTransition(roomId, decisionText);
-      return;
+      return finishWithoutAgreement(poll, roomId, 'ranking_no_votes', 'Nobody submitted a ranking.');
     }
 
     // A timed-out final vote must still finish the room. Leaving the general
     // topic as `polling` causes the automatic scheduler to recreate the same
     // poll forever. No vote is recorded as a neutral/no-preference outcome.
     if (isGlobalQuestion) {
-      const decisionString = 'No votes recorded; no preference was recorded.';
-      db.prepare('UPDATE polls SET has_consensus = 1 WHERE id = ?').run(pollId);
+      const quorum = finalQuorum(finalQuorumPercent(room), memberCount, 0);
+      const decisionString = `No votes recorded. 0 of ${memberCount} participants voted. ${quorum.message}`.trim();
+      db.prepare('UPDATE polls SET has_consensus = 0 WHERE id = ?').run(pollId);
       upsertRoomMemoryEntry(roomId, poll.suggestion || poll.question, {
         ...entry,
         status: 'resolved',
         summary: decisionString,
+        quorum_met: quorum.met,
+        vote_outcome: quorum.message || 'No votes recorded.',
         decision: decisionString,
         poll_id: pollId,
         poll_type: poll.poll_type,
         updated_at: nowIso()
       });
-      createBotMessage(roomId, 'The final poll closed with no votes. No preference was recorded, so this room will move forward.');
+      createBotMessage(roomId, decisionString);
       if (room?.room_type === 'group') {
         createBotMessage(roomId, 'This group is complete. Please wait while the other rooms finish.');
       }
@@ -3941,7 +3956,9 @@ export async function resolvePoll(pollId, roomId) {
     // The failed swipe is a one-way transition into continuous voting. It is
     // intentionally not recreated by the scheduler and cannot loop back to swipe.
     db.prepare('UPDATE polls SET has_consensus = 0, closed_reason = \'swipe_failed\' WHERE id = ?').run(pollId);
-    createContinuousPollFromSwipe(poll, roomId, entry, meaningfulRows);
+    const allSwipedNo = memberCount > 0 && votesCount === memberCount
+      && meaningfulRows.every(row => Number(row.votes) === 0);
+    createContinuousPollFromSwipe(poll, roomId, { ...entry, all_swiped_no: allSwipedNo }, meaningfulRows);
     localUpdateRoomStatusText(roomId, 'Live voting is open');
     emitDecisionStatus(ioRef);
     return;
@@ -3964,6 +3981,12 @@ export async function resolvePoll(pollId, roomId) {
   const maxVotes = rows[0]?.votes || 0;
   const tiedRows = rows.filter(r => r.votes === maxVotes);
   const isTie = maxVotes > 0 && tiedRows.length > 1;
+
+  if (poll.poll_type === 'ranking' && isTie) {
+    const names = tiedRows.map(row => row.option_text).join(', ');
+    return finishWithoutAgreement(poll, roomId, 'ranking_tie',
+      `The highest ranking score was tied at ${maxVotes} points (${names}).`);
+  }
 
   let actualTiedOptions = [];
   if (isTie) {
@@ -4089,23 +4112,13 @@ export async function resolvePoll(pollId, roomId) {
   resultsText = replaceOtherInRows(rows, pollId).map((r) => `${r.option_text}: ${r.votes}`).join('; ');
 
   if (isGlobalQuestion) {
-    db.prepare('UPDATE polls SET has_consensus = 1 WHERE id = ?').run(pollId);
-
-    // Report the breakdown across the ACTUAL options for this question. The general question now
-    // uses admin-defined options (not necessarily Yes/No/Abstained), so bucketing into yes/no/
-    // abstained produced "abstained: 100%" for any custom option set. Show each option's share.
-    const totalVotes = rows.reduce((sum, r) => sum + Number(r.votes || 0), 0);
-    let decisionString;
-    if (totalVotes > 0) {
-      decisionString = rows
-        .map((r) => `${r.option_text}: ${Math.round((Number(r.votes || 0) / totalVotes) * 100)}%`)
-        .join(', ');
-    } else {
-      decisionString = 'No votes recorded';
-    }
-
+    const result = describeFinalVote(rows, memberCount, finalQuorumPercent(room));
+    const decisionString = result.summary;
+    db.prepare('UPDATE polls SET has_consensus = ? WHERE id = ?').run(result.unique ? 1 : 0, pollId);
     upsertRoomMemoryEntry(roomId, poll.suggestion || poll.question, {
       status: 'resolved',
+      vote_outcome: result.outcome,
+      quorum_met: result.quorum.met,
       summary: decisionString,
       decision: decisionString,
       poll_id: pollId,
@@ -4131,11 +4144,11 @@ export async function resolvePoll(pollId, roomId) {
         winningOption = custom.custom_option_text.trim();
       }
     }
-    const lowerWinning = winningOption.toLowerCase();
+
 
     if (poll.replaces_option) {
       const isMatch = await evaluateOptionMatch(winningOption, poll.replaces_option);
-      if (lowerWinning.includes('keep current') || isMatch) {
+      if (isMatch) {
         createBotMessage(roomId, `The group decided to keep the current decision on: ${poll.replaces_option}.`);
         localUpdateRoomStatusText(roomId, `Continuing discussion (decided to keep current: ${poll.replaces_option})`);
         emitDecisionStatus(ioRef);
@@ -4182,86 +4195,12 @@ export async function resolvePoll(pollId, roomId) {
       }
     }
 
-    if (lowerWinning.includes('reopen')) {
-      const topic = (poll.suggestion || '').trim();
-      const questionLower = poll.question.toLowerCase();
-      const topicLower = topic.toLowerCase();
-
-      const closedPolls = db.prepare('SELECT id, suggestion FROM polls WHERE room_id = ? AND is_closed = 1 AND is_reopened = 0').all(roomId);
-      for (const cp of closedPolls) {
-        let matched = false;
-
-        // Check 1: Is the decided poll's suggestion mentioned in the reopen poll's question or suggestion?
-        if (cp.suggestion) {
-          const sugLower = cp.suggestion.trim().toLowerCase();
-          if (
-            questionLower.includes(sugLower) ||
-            (topicLower && (topicLower.includes(sugLower) || sugLower.includes(topicLower)))
-          ) {
-            matched = true;
-          }
-        }
-
-        // Check 2: Is the decided poll's winning option text mentioned in the reopen poll's question?
-        if (!matched) {
-          const winningOpt = db.prepare(`
-            SELECT po.option_text, COUNT(pv.user_id) as votes
-            FROM poll_options po
-            LEFT JOIN poll_votes pv ON pv.option_id = po.id
-            WHERE po.poll_id = ?
-            GROUP BY po.id
-            ORDER BY votes DESC, po.id ASC
-            LIMIT 1
-          `).get(cp.id);
-
-          if (winningOpt && winningOpt.option_text) {
-            const optText = winningOpt.option_text.trim().toLowerCase();
-            const cleanOptText = optText.replace(/^yes,?\s*/i, '').trim();
-            if (questionLower.includes(optText) || questionLower.includes(cleanOptText)) {
-              matched = true;
-            }
-          }
-        }
-
-        if (matched) {
-          db.prepare('UPDATE polls SET is_reopened = 1 WHERE id = ?').run(cp.id);
-          logAgentEvent('agent3', 'Reopened topic successfully', `Marked poll ${cp.id} (${cp.suggestion}) as reopened.`);
-        }
-      }
-
-      // Try to find the clean topic name to announce
-      let announceTopic = topic;
-      const topicMatch = poll.question.match(/(?:reopen the topic|reopen):\s*([^?]+)/i);
-      if (topicMatch && topicMatch[1]) {
-        announceTopic = topicMatch[1].trim();
-      }
-
-      createBotMessage(roomId, `Discussion reopened for topic: ${announceTopic}. Let's discuss it further.`);
-      logAgentEvent('agent3', 'Reopened topic', `Reopened topic "${announceTopic}" in room ${roomId}.`);
-      localUpdateRoomStatusText(roomId, `Discussion reopened for: ${announceTopic}`);
-      emitDecisionStatus(ioRef);
-      return;
-    }
-
-    if (lowerWinning.includes('keep current')) {
-      createBotMessage(roomId, `The group decided to keep the current decision on: ${poll.suggestion || ''}.`);
-      localUpdateRoomStatusText(roomId, `Continuing discussion (decided to keep current: ${poll.suggestion || ''})`);
-      emitDecisionStatus(ioRef);
-      return;
-    }
-
-
-
     const state = db.prepare('SELECT global_question, decision_context, general_description FROM system_state WHERE id = 1').get();
 
     const agreedOptions = getAccumulatedDecisions(roomId);
     const cumulativeDecision = agreedOptions.join(', ');
 
-    let decisionText = winningOption;
-    const lowerWin = decisionText.toLowerCase();
-    if (poll.suggestion && (lowerWin === 'yes' || lowerWin.startsWith('yes,') || lowerWin.startsWith('yes '))) {
-      decisionText = poll.suggestion;
-    }
+    const decisionText = winningOption;
     upsertRoomMemoryEntry(roomId, poll.suggestion || poll.question, {
       status: 'resolved',
       summary: resultsText,
@@ -4310,8 +4249,8 @@ export async function resolvePoll(pollId, roomId) {
 
         const finalPollExists = db.prepare('SELECT COUNT(*) as c FROM polls WHERE room_id = ? AND (suggestion = ? OR question = ?) AND is_closed = 0').get(roomId, topicName, questionText)?.c > 0;
         if (!finalPollExists) {
-          createMandatoryPoll(roomId, questionText, ['Yes', 'No', 'Abstained'], 'Showdown final poll initiated by Admin.', topicName, null, false, 'plurality');
-          createBotMessage(roomId, `All previous topics have been resolved. Now it is time to vote on the final question:\n\n**${questionText}**`);
+          if (!createMandatoryPoll(roomId, questionText, JSON.parse(generalQuestionRow?.predefined_answers_json || '[]'), 'Showdown final poll initiated by Admin.', topicName, null, false, 'plurality')) return;
+          createBotMessage(roomId, `The topic rounds have ended. Now it is time to vote on the final question:\n\n**${questionText}**`);
         }
         return;
       }
@@ -4387,8 +4326,8 @@ export async function resolvePoll(pollId, roomId) {
 
         const finalPollExists = db.prepare('SELECT COUNT(*) as c FROM polls WHERE room_id = ? AND (suggestion = ? OR question = ?) AND is_closed = 0').get(roomId, topicName, questionText)?.c > 0;
         if (!finalPollExists) {
-          createMandatoryPoll(roomId, questionText, ['Yes', 'No', 'Abstained'], 'Showdown final poll initiated by Admin.', topicName, null, false, 'plurality');
-          createBotMessage(roomId, `All previous topics have been resolved. Now it is time to vote on the final question:\n\n**${questionText}**`);
+          if (!createMandatoryPoll(roomId, questionText, JSON.parse(generalQuestionRow?.predefined_answers_json || '[]'), 'Showdown final poll initiated by Admin.', topicName, null, false, 'plurality')) return;
+          createBotMessage(roomId, `The topic rounds have ended. Now it is time to vote on the final question:\n\n**${questionText}**`);
         }
       }
     }
@@ -4656,6 +4595,7 @@ function buildDecisionRecapEntry({ topic, question, decision, pollType, totalVot
 }
 
 export function getConvergenceSummaryData(round = 1) {
+  const omittedTopics = new Set(omittedAllocationTopics());
   const groupRooms = db.prepare(`SELECT id, name, topic_memory_json FROM rooms WHERE room_type = 'group' AND decision_round = ?`).all(round);
   
   const decisions = db.prepare('SELECT room_id, decision_text FROM room_decisions WHERE decision_round = ?').all(round);
@@ -4675,6 +4615,7 @@ export function getConvergenceSummaryData(round = 1) {
     let memory = [];
     try { memory = JSON.parse(room.topic_memory_json || '[]'); } catch (e) {}
     for (const entry of memory) {
+      if (omittedTopics.has(entry.key)) continue;
       if (!topicsMap[entry.key]) {
         topicsMap[entry.key] = {
            question: entry.question,
@@ -4794,6 +4735,12 @@ export async function getDetailedConvergenceRecap(round = 2) {
       const decision = entry.decision || entry.summary || 'No decision';
       const pollId = entry.poll_id;
       const pollType = entry.poll_type || 'plurality';
+      if (entry.status === 'unresolved') {
+        const voters = db.prepare('SELECT COUNT(DISTINCT user_id) AS n FROM poll_votes WHERE poll_id = ?').get(pollId);
+        result.push({ topic, question, decision, poll_type: pollType, total_votes: voters.n,
+          options: [], winner_percentage: null, compatibility: null, consensus_arguments: [] });
+        continue;
+      }
 
       if (!pollId) {
         result.push({
@@ -5180,7 +5127,7 @@ async function sweepPersonalRoomsForProgress() {
       JOIN users u ON u.id = rm.user_id
       WHERE r.room_type = 'personal'
         AND COALESCE(r.collection_complete, 0) = 0
-        AND u.is_admin = 0
+        AND u.is_admin = 0 AND u.excluded_at IS NULL
         AND r.name = u.username || '-personal'
     `
     )
@@ -5251,7 +5198,7 @@ export function finalizeConvergenceReviewWindow(roomId) {
   if (toDiscuss.length > 0) {
     msg += `We now need to discuss and vote on the following ${toDiscuss.length === 1 ? 'point that was' : 'points that were'} not fully agreed across the previous rooms${reopenedTopics.length ? ' (including the ones you reopened)' : ''}:\n`;
     msg += toDiscuss.map((t) => `• ${t}`).join('\n');
-    msg += `\n\nOnce these are settled, we will hold the final vote on the main question.`;
+    msg += `\n\nAfter discussing these topics, we will hold the final vote on the main question.`;
   } else {
     msg += 'Every sub-topic was agreed across the previous rooms, so we will go straight to the final vote on the main question.';
   }
@@ -5378,22 +5325,23 @@ export function refreshConvergenceSummaries() {
   }
 }
 
+export async function recoverFinalReports() {
+  const state = db.prepare('SELECT current_phase, discussion_round FROM system_state WHERE id = 1').get();
+  if (state?.current_phase !== 'completed') return;
+  const room = db.prepare(`
+    SELECT id, recap_report FROM rooms
+    WHERE room_type = 'convergence' AND decision_round = ? AND is_active = 0
+    ORDER BY id DESC LIMIT 1
+  `).get(state.discussion_round);
+  if (room && !room.recap_report?.trim()) await generateAndEmitFinalReport(room.id);
+}
+
 export function initAgent3(io) {
   ioRef = io;
   refreshConvergenceSummaries();
-  const recoverFinalReports = () => {
-    if (db.prepare("SELECT current_phase FROM system_state WHERE id = 1").get()?.current_phase !== 'completed') return;
-    const pending = db.prepare(`
-      SELECT id FROM rooms
-      WHERE room_type = 'convergence' AND decision_round >= 2
-        AND is_active = 0 AND collection_complete = 0
-        AND (recap_report IS NULL OR TRIM(recap_report) = '')
-      ORDER BY id DESC LIMIT 1
-    `).get();
-    if (pending) generateAndEmitFinalReport(pending.id);
-  };
-  setTimeout(recoverFinalReports, 0);
-  setInterval(recoverFinalReports, 10000);
+  // The standard decision timers deliberately ignore completed runs.
+  globalThis.setTimeout(recoverFinalReports, 0).unref();
+  globalThis.setInterval(recoverFinalReports, 10000).unref();
   if (db.prepare('SELECT current_phase FROM system_state WHERE id = 1').get()?.current_phase === 'gathering') {
     for (const room of db.prepare("SELECT id FROM rooms WHERE room_type = 'personal' AND is_active = 1 AND collection_complete = 0").all()) repairPersonalPollSequence(room.id);
   }
@@ -5577,6 +5525,13 @@ export async function forceShowdownForRoom(roomId) {
     await resolvePoll(op.id, roomId);
   }
 
+  if (isConvergenceReviewLocked(roomId) ||
+      db.prepare('SELECT id FROM polls WHERE room_id = ? AND is_closed = 0').get(roomId) ||
+      !db.prepare('SELECT id FROM rooms WHERE id = ? AND is_active = 1 AND collection_complete = 0').get(roomId)) return;
+
+  if (db.prepare(`SELECT id FROM polls WHERE room_id = ? AND poll_type = 'continuous'
+    AND review_until IS NOT NULL AND transitioned_to_poll_id IS NULL`).get(roomId)) return;
+
   // 2. Find all unresolved topics in the room memory (excluding the general-question)
   const unresolved = getUnresolvedRoomMemoryTopics(roomId);
   const nonGeneralUnresolved = unresolved.filter(topic => {
@@ -5619,7 +5574,7 @@ export async function forceShowdownForRoom(roomId) {
       validOptions = ['Yes', 'No', 'Abstain'];
     }
 
-    createMandatoryPoll(roomId, topic.question || `Do you agree to resolve: ${topicKey}?`, validOptions, 'Showdown initiated by Admin.', topicKey, null, false, 'ranking');
+    if (!createMandatoryPoll(roomId, topic.question || `Do you agree to resolve: ${topicKey}?`, validOptions, 'Showdown initiated by Admin.', topicKey, null, false, 'ranking')) return;
     createBotMessage(roomId, `Admin initiated a Showdown for topic: ${topicKey || topic.question}. Please rank the options.`);
   } else {
     // Immediately create the final plurality poll on general-question
@@ -5629,81 +5584,15 @@ export async function forceShowdownForRoom(roomId) {
 
     const finalPollExists = db.prepare('SELECT COUNT(*) as c FROM polls WHERE room_id = ? AND (suggestion = ? OR question = ?) AND is_closed = 0').get(roomId, topicName, questionText)?.c > 0;
     if (!finalPollExists) {
-      createMandatoryPoll(roomId, questionText, ['Yes', 'No', 'Abstained'], 'Showdown final poll initiated by Admin.', topicName, null, false, 'plurality');
-      createBotMessage(roomId, `All previous topics have been resolved. Now it is time to vote on the final question:\n\n**${questionText}**`);
+      if (!createMandatoryPoll(roomId, questionText, JSON.parse(generalQuestionRow?.predefined_answers_json || '[]'), 'Showdown final poll initiated by Admin.', topicName, null, false, 'plurality')) return;
+      createBotMessage(roomId, `The topic rounds have ended. Now it is time to vote on the final question:\n\n**${questionText}**`);
     }
   }
 }
 
 export async function forceShowdown() {
-  const activeRooms = db.prepare("SELECT id, room_type FROM rooms WHERE is_active = 1 AND room_type IN ('group', 'convergence')").all();
-  const state = db.prepare('SELECT global_question, decision_context, general_description FROM system_state WHERE id = 1').get();
-
-  for (const { id: roomId } of activeRooms) {
-    // 1. Resolve any active open poll first
-    const openPolls = db.prepare('SELECT id FROM polls WHERE room_id = ? AND is_closed = 0').all(roomId);
-    for (const op of openPolls) {
-      await resolvePoll(op.id, roomId);
-    }
-
-    // 2. Find all unresolved topics in the room memory (excluding the general-question)
-    const unresolved = getUnresolvedRoomMemoryTopics(roomId);
-    const nonGeneralUnresolved = unresolved.filter(topic => {
-      const isGen = topic.is_general_question ||
-        topic.key === 'general-question' ||
-        topic.topic === 'general-question' ||
-        topic.suggestion === 'general-question';
-      return !isGen;
-    });
-
-    if (nonGeneralUnresolved.length > 0) {
-      // Create a ranking poll for each unresolved topic
-      for (const topic of nonGeneralUnresolved) {
-        const topicKey = topic.suggestion || topic.key;
-        const lastPoll = db.prepare('SELECT id FROM polls WHERE room_id = ? AND (suggestion = ? OR question = ?) ORDER BY id DESC LIMIT 1').get(roomId, topicKey, topic.question);
-        
-        let validOptions = [];
-        if (lastPoll) {
-          const options = db.prepare('SELECT option_text FROM poll_options WHERE poll_id = ?').all(lastPoll.id).map(o => o.option_text);
-          validOptions = options.filter(o => o.toLowerCase() !== 'other' && o.toLowerCase() !== 'keep discussing');
-        }
-
-        if (validOptions.length < 2 && topic.options) {
-          validOptions = topic.options.filter(o => typeof o === 'string' && o.toLowerCase() !== 'other' && o.toLowerCase() !== 'keep discussing');
-        }
-
-        if (validOptions.length < 2) {
-          const questionRow = db.prepare('SELECT question_text, predefined_answers_json FROM gathering_questions WHERE topic = ?').get(topic.key);
-          if (questionRow) {
-            try {
-              const parsed = JSON.parse(questionRow.predefined_answers_json);
-              if (Array.isArray(parsed)) {
-                validOptions = parsed.filter(o => typeof o === 'string' && o.toLowerCase() !== 'other' && o.toLowerCase() !== 'keep discussing');
-              }
-            } catch (e) { }
-          }
-        }
-
-        if (validOptions.length < 2) {
-          validOptions = ['Yes', 'No', 'Abstain'];
-        }
-
-        createMandatoryPoll(roomId, topic.question || `Do you agree to resolve: ${topicKey}?`, validOptions, 'Showdown initiated by Admin.', topicKey, null, false, 'ranking');
-        createBotMessage(roomId, `Admin initiated a Showdown for topic: ${topicKey || topic.question}. Please rank the options.`);
-      }
-    } else {
-      // Immediately create the final plurality poll on general-question
-      const generalQuestionRow = getGeneralQuestionRow();
-      const questionText = generalQuestionRow?.question_text || state?.global_question || 'Do you agree on the final question?';
-      const topicName = generalQuestionRow?.topic || 'general-question';
-
-      const finalPollExists = db.prepare('SELECT COUNT(*) as c FROM polls WHERE room_id = ? AND (suggestion = ? OR question = ?) AND is_closed = 0').get(roomId, topicName, questionText)?.c > 0;
-      if (!finalPollExists) {
-        createMandatoryPoll(roomId, questionText, ['Yes', 'No', 'Abstained'], 'Showdown final poll initiated by Admin.', topicName, null, false, 'plurality');
-        createBotMessage(roomId, `All previous topics have been resolved. Now it is time to vote on the final question:\n\n**${questionText}**`);
-      }
-    }
-  }
+  const rooms = db.prepare("SELECT id FROM rooms WHERE is_active = 1 AND room_type IN ('group', 'convergence')").all();
+  for (const room of rooms) await forceShowdownForRoom(room.id);
 }
 
 export async function handleTieProCon(roomId, tiedOptions, pollId = null) {
@@ -5779,7 +5668,7 @@ export function cancelDecisionWork() {
   pendingRooms.clear();
 }
 
-export function interruptDecisionProcess(isCompletion = false) {
+export function interruptDecisionProcess(isCompletion = false, reason = '') {
   cancelDecisionWork();
   const stoppedRunId = db.prepare('SELECT decision_run_id FROM system_state WHERE id = 1').get()?.decision_run_id;
 
@@ -5815,18 +5704,18 @@ export function interruptDecisionProcess(isCompletion = false) {
     logAgentEvent('system', 'Process completed', 'All timers cleared, polls closed, and rooms deactivated.');
   } else {
     // 4. Set system state to idle/interrupted
-    db.prepare("UPDATE system_state SET current_phase = 'idle', showdown_initiated = 0 WHERE id = 1").run();
+    db.prepare('UPDATE system_state SET current_phase = ?, showdown_initiated = 0 WHERE id = 1').run(reason ? 'interrupted' : 'idle');
 
     // 5. Emit updates
     if (ioRef) {
       emitDecisionStatus(ioRef);
-      ioRef.emit('process_interrupted');
+      ioRef.emit('process_interrupted', { reason });
       const rooms = db.prepare('SELECT id FROM rooms').all();
       for (const r of rooms) {
         emitRoomUpdated(r.id, false);
       }
     }
-    logAgentEvent('system', 'Process interrupted by Admin', 'All timers cleared, polls closed, and rooms deactivated.');
+    logAgentEvent('system', reason ? 'No eligible participants' : 'Process interrupted by Admin', reason || 'All timers cleared, polls closed, and rooms deactivated.');
   }
 }
 
@@ -5986,6 +5875,9 @@ function getDiscussionGroupTopicEvidence(topicKey, round) {
 }
 
 export function buildDecisionProvenance({ entry, isGeneralQuestion, pollId, groupEvidence, totalMembers, finalReviewAgreedCount = 0 }) {
+  if (entry.status === 'unresolved') {
+    return { code: 'unresolved', label: 'Voting ended without agreement on this topic.' };
+  }
   if (isGeneralQuestion) {
     return {
       code: 'final_global_vote',
@@ -6208,7 +6100,7 @@ export async function generateRoomAnalysisReport(roomId) {
 
     // Always report at least 2 options.
     // If the top 2 combined got less than 50% of the votes together, report the top 3 options.
-    const scoreDenominator = actualType === 'ranking'
+    const scoreDenominator = isGeneralQuestion ? Math.max(1, totalVotes) : actualType === 'ranking'
       ? Math.max(1, totalMembers * Math.max(sorted.length, 1))
       : Math.max(1, totalMembers);
     const top2Votes = sorted.slice(0, 2).reduce((sum, opt) => sum + (opt?.votes || 0), 0);
@@ -6255,8 +6147,8 @@ export async function generateRoomAnalysisReport(roomId) {
     return report;
   }
 
-  if (!client) {
-    // Fallback static report generation if client is null
+  // Keep the exact, non-binding outcome when the quorum was missed.
+  if (!client || memory.some(entry => entry.quorum_met === false || entry.status === 'unresolved')) {
     let report = `# Discussion Summary - ${room.name}\n\n`;
     report += `**Global Question:** ${state?.global_question || 'N/A'}\n\n`;
     for (const t of topicDataForLLM) {
@@ -6309,12 +6201,15 @@ ${isPreliminary ? `1. Write a brief, concise results summary in Markdown format.
       metadata: { roomId, caller: 'agent3-recap' },
       timeout: 60_000
     });
-    const reportText = response.choices?.[0]?.message?.content || 'No report generated.';
+    throwIfWorkCancelled();
+    const reportText = response.choices?.[0]?.message?.content?.trim();
+    if (!reportText) throw new Error('Empty report');
     
     // Store in DB
     db.prepare("UPDATE rooms SET recap_report = ?, collection_complete = CASE WHEN room_type = 'convergence' THEN 1 ELSE collection_complete END, timer_expires_at = NULL WHERE id = ?").run(reportText, roomId);
     return reportText;
   } catch (err) {
+    throwIfWorkCancelled();
     console.error('Error generating room analysis report:', err);
     const fallbackReport = `# Final Analysis Report\n\n**Global question:** ${state?.global_question || 'Not recorded'}\n\n${topicDataForLLM.map((topic) => `## ${topic.topic}\n**Decision:** ${topic.decision}\n**Decision provenance:** ${topic.decision_provenance || 'Not recorded'}\n${(topic.options || []).map((option) => `- ${option.text}: ${option.scoreOrVotes} (${option.percentage}%)`).join('\n') || 'No vote totals recorded.'}`).join('\n\n')}\n\nThis report uses the recorded decisions and vote totals; narrative analysis could not be generated.`;
     db.prepare("UPDATE rooms SET recap_report = ?, collection_complete = CASE WHEN room_type = 'convergence' THEN 1 ELSE collection_complete END, timer_expires_at = NULL WHERE id = ?").run(fallbackReport, roomId);

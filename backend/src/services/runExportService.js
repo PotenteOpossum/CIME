@@ -1,3 +1,4 @@
+import { getTopicAllocationReview } from './topicAllocationService.js';
 import { db } from '../config/db.js';
 import { getDecisionSettings } from './agentConfigService.js';
 import { readLog } from './decisionLogService.js';
@@ -149,6 +150,7 @@ export function buildComputedRunExport() {
   const records = {
     introductionAcknowledgements: introduction.acknowledgements,
     surveyResponses: surveys.responses,
+    exclusions: db.prepare("SELECT id AS user_id, username, excluded_at, exclusion_stage FROM users WHERE excluded_at IS NOT NULL ORDER BY id").all(),
     users,
     ...(process.env.CIME_ENGINE === 'true' ? { participantIdentities: db.prepare('SELECT user_id, joined_at, prolific_pid, prolific_study_id, prolific_session_id FROM run_participants ORDER BY user_id').all() } : {}),
     adminUsers,
@@ -198,6 +200,8 @@ export function buildComputedRunExport() {
     },
     configuration: {
       discussionType,
+      finalQuorumPercent: simplifiedSession?.config.finalQuorumPercent ?? (state.final_quorum_percent || null),
+      ...(discussionType === 'full' ? { topicAllocation: getTopicAllocationReview() } : {}),
       ...(simplifiedSession ? { simplifiedDiscussion: simplifiedSession } : {}),
       ...(simplifiedSettings ? { simplifiedSettings } : {}),
       introduction: introduction.definition,

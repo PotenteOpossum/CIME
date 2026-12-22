@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { fail, now, randomToken } from "./security.js";
-import { getDiscussionType, validateDiscussionType, validateSimplifiedTopics } from '../../../shared/discussionSchema.mjs';
+import { validateFinalQuorum, validateBallots, getDiscussionType, validateDiscussionType, validateSimplifiedTopics } from '../../../shared/discussionSchema.mjs';
 
 export function parseConfig(run) {
   return JSON.parse(run.config_json || "{}");
 }
 export function validateDraft(config) {
+  validateFinalQuorum(config.finalQuorumPercent);
   validateDiscussionType(getDiscussionType(config));
   for (const key of [
     "globalQuestion",
@@ -133,6 +134,7 @@ export function runService(store, manager) {
           "Provide the main question, context and at least one discussion question",
         );
       validateDraft(config);
+      validateBallots(config);
       validateSimplifiedTopics(config);
       const state = await manager.call(run, "/state");
       if (simulation && state.participants.length)
@@ -140,7 +142,7 @@ export function runService(store, manager) {
           409,
           "Use a fresh run for simulations so human participants are kept separate",
         );
-      if (!simulation && !state.participants.length)
+      if (!simulation && !state.participants.some(person => !person.excluded_at))
         throw fail(400, "At least one participant must join before starting");
       config.configuration_snapshot = await manager.call(run, "/configuration");
       config.settings = config.configuration_snapshot.settings;

@@ -1,3 +1,4 @@
+import TopicAllocationReview from '../../../shared/TopicAllocationReview.jsx';
 import { useEffect, useState } from "react";
 import { platformRequest } from "./client.js";
 
@@ -40,6 +41,14 @@ export default function LiveRoomMonitoring({ runId, discussionType }) {
       setBusy(false);
     }
   }
+  async function applyTopicChoices(choices) {
+    setBusy(true); setError('');
+    try {
+      await platformRequest(`/platform/runs/${runId}/engine/admin/decision-process/topic-allocation`, {method:'POST',body:JSON.stringify(choices)});
+      setData(await platformRequest(`/platform/runs/${runId}/engine/admin/monitoring`));
+    } catch(error) { setError(error.message); }
+    finally { setBusy(false); }
+  }
   const personal = data?.personalSummary;
   return (
     <section className="platform-card">
@@ -51,6 +60,7 @@ export default function LiveRoomMonitoring({ runId, discussionType }) {
         </p>
       )}
       {!data && !error && <p>Loading rooms…</p>}
+      {discussionType !== 'simplified' && <TopicAllocationReview review={data?.topicAllocation} onSubmit={applyTopicChoices} busy={busy}/>}
       {data && (
         <div className="platform-grid">
           {personal && discussionType !== 'simplified' && (

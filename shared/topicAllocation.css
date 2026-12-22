@@ -1,0 +1,71 @@
+.topic-allocation {
+  padding: 1.25rem;
+  border: 1px solid #a8b8ab;
+  border-radius: 1rem;
+  background: #f4f8f2;
+  color: #24352a;
+  margin-block: 1rem;
+}
+.topic-allocation h3,
+.topic-allocation h4 {
+  font-weight: 700;
+  margin: 0 0 0.75rem;
+  color: #24352a;
+}
+.topic-allocation p {
+  margin: 0.65rem 0;
+  line-height: 1.6;
+}
+.topic-allocation form {
+  display: grid;
+  gap: 1rem;
+  margin: 1rem 0;
+}
+.topic-allocation label {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(12rem, 1fr);
+  gap: 0.75rem;
+  align-items: center;
+  font-weight: 600;
+}
+.topic-allocation select {
+  border: 1px solid #a8b8ab;
+  border-radius: 0.5rem;
+  padding: 0.65rem;
+  background: white;
+  color: #24352a;
+  width: 100%;
+}
+.topic-allocation button {
+  justify-self: start;
+  border: 0;
+  border-radius: 0.6rem;
+  padding: 0.75rem 1rem;
+  background: #304c39;
+  color: white;
+  font-weight: 600;
+  cursor: pointer;
+}
+.topic-allocation button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.topic-allocation ul {
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 0.6rem;
+}
+.topic-allocation li {
+  display: grid;
+  gap: 0.2rem;
+  padding: 0.7rem;
+  background: white;
+  border-radius: 0.5rem;
+  line-height: 1.5;
+}
+@media (max-width: 600px) {
+  .topic-allocation label {
+    grid-template-columns: 1fr;
+  }
+}

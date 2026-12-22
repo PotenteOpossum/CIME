@@ -205,7 +205,7 @@ export function pendingPreSurveyParticipants() {
   return db
     .prepare(
       `SELECT u.id, u.username FROM users u JOIN run_participants p ON p.user_id = u.id
-    WHERE u.is_admin = 0 AND NOT EXISTS (SELECT 1 FROM survey_responses r WHERE r.stage = 'pre' AND r.user_id = u.id AND r.run_id = ?)`,
+    WHERE u.is_admin = 0 AND u.excluded_at IS NULL AND NOT EXISTS (SELECT 1 FROM survey_responses r WHERE r.stage = 'pre' AND r.user_id = u.id AND r.run_id = ?)`,
     )
     .all(runId());
 }

@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
-import { allSurveyQuestions } from '../../shared/surveyLogic.mjs';
+import { allSurveyQuestions } from "../../shared/surveyLogic.mjs";
 
 process.env.DATABASE_URL = "";
 process.env.JWT_SECRET = "survey-platform-test-secret-at-least-32-characters";
@@ -76,6 +76,7 @@ test(
     ).run;
     const config = {
       globalQuestion: "Improve the square?",
+      finalQuorumPercent: 60,
       decisionContext: "Public space",
       deliberationQuestions: [
         {
@@ -197,6 +198,44 @@ test(
       token: bob.token,
       status: 201,
     });
+    const join = (username) =>
+      request("/platform/invitations/" + invite + "/join", {
+        body: { username },
+      });
+    const absent = await join("Absent");
+    const dropout = await join("Dropout");
+    await request(engine + "/surveys/pre/responses", {
+      body: { answers: { choice: "Yes" } },
+      token: dropout.token,
+      status: 201,
+    });
+    const details = () =>
+      request("/platform/runs/" + run.id, { token: owner.token });
+    const roster = (await details()).participants;
+    const excludePath = (username) =>
+      "/platform/runs/" +
+      run.id +
+      "/participants/" +
+      roster.find((person) => person.username === username).id +
+      "/exclude";
+    assert.equal(
+      roster.find((person) => person.username === "Absent").waiting_for,
+      "Pre-survey",
+    );
+    await request(excludePath("Absent"), { body: {}, token: owner.token });
+    await request(excludePath("Absent"), {
+      body: {},
+      token: owner.token,
+      status: 409,
+    });
+    await request("/platform/participants/" + run.id, {
+      token: absent.token,
+      status: 401,
+    });
+    await request("/platform/invitations/" + invite + "/join", {
+      body: { recoveryCode: absent.recoveryCode },
+      status: 403,
+    });
     await request(`/platform/runs/${run.id}/start`, {
       body: {},
       token: owner.token,
@@ -205,10 +244,31 @@ test(
       (await request(`${engine}/surveys`, { token: alice.token })).pending,
       null,
     );
+    await request(excludePath("Dropout"), { body: {}, token: owner.token });
+    await request("/platform/participants/" + run.id, {
+      token: dropout.token,
+      status: 401,
+    });
+    const after = (await details()).participants;
+    assert.equal(after.filter((p) => !p.excluded_at).length, 2);
+    assert.equal(
+      after.find((p) => p.username === "Dropout").exclusion_stage,
+      "gathering",
+    );
+    assert.equal(
+      after.find((p) => p.username === "Absent").exclusion_stage,
+      "idle",
+    );
+    const exported = await request(engine + "/admin/decision-process/export", {
+      token: owner.token,
+    });
+    assert.equal(exported.records.exclusions.length, 2);
+    assert.equal(exported.configuration.finalQuorumPercent, 60);
     const responses = await request(`${engine}/admin/surveys/export`, {
       token: owner.token,
     });
-    assert.equal(responses.responses.length, 2);
+    assert.equal(responses.responses.length, 3);
+    assert.ok(responses.responses.some((row) => row.username === "Dropout"));
     assert.equal(
       responses.responses.find((r) => r.username === "Alice").answers.why,
       "Prefer discussion",
@@ -217,6 +277,37 @@ test(
 
     // Drive completion through isolated test storage, without running model calls.
     const runDb = new Database(path.join(directory, "runs", run.id, "chat.db"));
+    assert.equal(
+      runDb.prepare("SELECT final_quorum_percent FROM system_state").get()
+        .final_quorum_percent,
+      60,
+    );
+    assert.equal(
+      runDb
+        .prepare(
+          "SELECT COUNT(*) AS n FROM rooms WHERE room_type='personal' AND is_active=1",
+        )
+        .get().n,
+      2,
+    );
+    await request(engine + "/admin/decision-process/agent-chat", {
+      token: owner.token,
+      body: { message: "Close personal chats" },
+    });
+    const groupUsers = runDb
+      .prepare(
+        "SELECT DISTINCT u.username FROM users u JOIN room_members rm ON rm.user_id=u.id JOIN rooms r ON r.id=rm.room_id WHERE u.is_admin=0 AND r.room_type='group' ORDER BY u.username",
+      )
+      .all();
+    assert.deepEqual(
+      groupUsers.map((u) => u.username),
+      ["Alice", "Bob"],
+    );
+    await request(excludePath("Alice"), {
+      body: {},
+      token: owner.token,
+      status: 409,
+    });
     runDb
       .prepare(
         "UPDATE system_state SET current_phase = 'completed' WHERE id = 1",
@@ -267,5 +358,24 @@ test(
       token: alice.token,
       status: 401,
     });
+    const next = "/platform/runs/" + repeated.id;
+    await request(next + "/admission", {
+      body: { open: true },
+      token: owner.token,
+    });
+    const last = await request(
+      "/platform/invitations/" +
+        repeated.invite_url.split("/").at(-1) +
+        "/join",
+      { body: { username: "Only participant" } },
+    );
+    await request(next + "/participants/" + last.user.id + "/exclude", {
+      body: {},
+      token: owner.token,
+    });
+    const stopped = await request(next, { token: owner.token });
+    assert.equal(stopped.run.status, "interrupted");
+    assert.equal(stopped.run.admission_open, false);
+    assert.match(stopped.notice, /without a decision/);
   },
 );

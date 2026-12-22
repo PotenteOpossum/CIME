@@ -72,3 +72,64 @@ export function validateSimplifiedTopics(config) {
       );
   }
 }
+
+// Validate at start so unfinished drafts can still be saved.
+export function validateFinalQuorum(percent) {
+  if (percent == null) return;
+  if (!Number.isInteger(percent) || percent < 1 || percent > 100)
+    throw Object.assign(
+      new Error(
+        "Set the final voting quorum to a whole percentage from 1 to 100.",
+      ),
+      { status: 400 },
+    );
+}
+
+export function validateBallots(config) {
+  validateFinalQuorum(config.finalQuorumPercent);
+  const fail = (message) => {
+    throw Object.assign(new Error(message), { status: 400 });
+  };
+  const key = (value) =>
+    String(value ?? "")
+      .trim()
+      .toLowerCase()
+      .replace(/\s+/g, " ");
+  const checkOptions = (options, label) => {
+    const values = (options || []).map(key).filter(Boolean);
+    if (values.some((value) => ["other", "keep discussing"].includes(value)))
+      fail(
+        `${label} uses a reserved voting control. Rename “Other” or “Keep discussing”.`,
+      );
+    if (new Set(values).size < 2 || new Set(values).size !== values.length)
+      fail(
+        `${label} needs at least two options and each option must be distinct.`,
+      );
+  };
+  if (config.generalQuestionAnswers?.some((value) => key(value)))
+    checkOptions(config.generalQuestionAnswers, "The main question");
+  if (getDiscussionType(config) === "simplified") return;
+  const names = new Set([
+    "general-question",
+    "all topics",
+    "other",
+    "keep discussing",
+  ]);
+  const questions = new Set([key(config.globalQuestion)]);
+  for (const [index, topic] of (config.deliberationQuestions || []).entries()) {
+    const name = key(topic.topic) || `topic-${index + 1}`;
+    const question = key(topic.question_text || topic.question);
+    if (topic.is_general_question || names.has(name))
+      fail(
+        `Topic ${index + 1} has a duplicate or reserved name. Choose a different name.`,
+      );
+    if (!question || questions.has(question))
+      fail(`Topic ${index + 1} needs a distinct discussion question.`);
+    names.add(name);
+    questions.add(question);
+    checkOptions(
+      topic.predefined_answers || topic.answers,
+      `Topic ${index + 1}`,
+    );
+  }
+}

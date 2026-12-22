@@ -113,7 +113,7 @@ The `room_members` table connects accounts to rooms. Personal-room initializatio
 
 Administrators may observe rooms as administrative members. The ordinary room-message socket handler rejects administrator chat messages; administrative bot-message and console operations are separate interventions. These observers are excluded from the intended participant counts used by normal voting and participation logic. When reconstructing an experiment, distinguish administrative memberships from actual participants.
 
-Membership can change because of regrouping, progression to convergence, or inactivity removal. The resulting room population is therefore not necessarily the complete `users` table. A registered account that is not active in a simulation should not be treated as a simulated participant.
+Membership can change because of regrouping, progression to convergence, or explicit exclusion. The resulting room population is therefore not necessarily the complete `users` table. A registered account that is not active in a simulation should not be treated as a simulated participant.
 
 ### Participant interface
 
@@ -123,7 +123,7 @@ Participants can review outcomes, interact with the convergence summary, and pro
 
 ### Inactivity and process repair
 
-The inactivity setting governs warnings after a period without relevant activity. The implemented warning gives an additional minute to interact before removal. Membership removal can change the number of eligible voters, so it can affect quorum and approval requirements. Inactivity is not a neutral display preference in an experiment.
+Full CIME displays a dismissible reminder after inactivity following a message, vote or swipe. Reminders pause during mandatory votes. Ignoring one has no effect on membership, voting rights or quorum.
 
 The Rooms page includes operations for removing discussion groups and restoring personal memberships. These are management operations, not substitutes for exporting a run. Deleting a user or room can alter the evidence remaining in the database.
 
@@ -165,9 +165,9 @@ The live interface retains a control for proposing an alternative. The backend v
 
 ### 4.5 Timeout, review, and ranking
 
-When live voting times out without stable agreement, the backend stores a snapshot and enters a one-minute review before ranking. The review is part of the voting transition; refreshing a browser does not restart its deadline. The ranking candidate set includes leading substantive options and retained selected alternatives. If there are not enough valid candidates, the backend can leave the topic open rather than create an unusable ranking poll.
+When live voting times out without stable agreement, the backend stores a snapshot and enters a one-minute review before ranking. The review is part of the voting transition; refreshing a browser does not restart its deadline. The ranking candidate set includes leading substantive options and retained selected alternatives. When everyone explicitly rejects every choice, live voting still allows alternatives. Rejected options stay out of ranking. Without agreement or enough alternatives to rank, the topic ends unresolved.
 
-Ranking applies a Borda count. For `m` options, an option placed at rank `r` receives `m - r + 1` points. Ranking ties are ordered by the stored option identifier. When no ranking votes are cast, the current implementation defaults to the first stored candidate, described in the transition as the preceding leader. This is a procedural default, not evidence that participants endorsed it. Researchers should retain the recorded closure reason and distinguish this case from an ordinary voted outcome.
+Ranking applies a Borda count. For `m` options, an option placed at rank `r` receives `m - r + 1` points. A tie for first place or zero submitted rankings leaves the topic unresolved. Collective review revisits unresolved subgroup topics once. Any topic still unresolved is identified in the final report with the reason, and voting on the main question proceeds.
 
 The database separates `poll_type`, `poll_stage`, `chain_stage`, expiry, closure reason, review deadline, and the successor poll identifier. These fields are more informative than counting polls alone: several records may belong to one topic's decision sequence.
 
@@ -254,7 +254,7 @@ The JSON editor validates supported fields through [adminJsonConfig.js](admin-fr
 | `convergence_summary_minutes` | 1; 1–10 | Opening review window in the convergence room, before voting is unlocked. |
 | `time_before_poll_seconds` | 10; 0–120 | Pause after the next-topic announcement or final recap before the scheduled ballot opens. |
 | `user_poll_rate_limit` | 11; 0–11 | User-requested poll limit per five minutes per room. 0 disables requests; 1–10 sets the limit; 11 means unlimited. Readiness rules still apply. |
-| `user_inactivity_timeout_minutes` | 5; 3–15 | Inactivity period before a warning and the additional one-minute response opportunity. Removal can affect membership and voting thresholds. |
+| `user_inactivity_timeout_minutes` | 5 (3–15) | Minutes before a reminder. Inactivity never removes participants. |
 | `clustering_strategy` | `mixed`; enum | `random`, `homophilic`, `heterophilic`, `mixed`, or `topic_preference`. |
 | `clustering_min_users_per_room` | 2; 2–50 | Intended minimum group size; feasibility depends on the selected population. |
 | `clustering_min_rooms` | 1; 1–50 | Intended minimum number of groups; record actual assignments as well. |

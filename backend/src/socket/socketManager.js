@@ -97,7 +97,11 @@ export function attachSocketHandlers(io) {
       // ask clarifying questions, explain their vote, and respond to the facilitator while
       // a mandatory poll is open; the vote endpoint independently validates poll expiry.
       const lifecycle = db.prepare('SELECT room_type, is_active FROM rooms WHERE id = ?').get(parsedRoomId);
-      if (lifecycle?.room_type === 'plenary') {
+      if (lifecycle?.is_active !== 1) {
+        socket.emit('error_message', { error: 'This discussion has ended.' });
+        return;
+      }
+      if (lifecycle.room_type === 'plenary') {
         advanceSimplifiedCime();
         if (db.prepare('SELECT is_active FROM rooms WHERE id = ?').get(parsedRoomId)?.is_active !== 1) {
           socket.emit('error_message', { error: 'This discussion has ended.' });

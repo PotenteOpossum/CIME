@@ -697,6 +697,7 @@ export function RunPage() {
       </Shell>
     );
   const { run } = data;
+  const eligibleCount = data.participants.filter(person => !person.excluded_at).length;
   const simplified = run.discussion_type === 'simplified';
   return (
     <Shell>
@@ -715,6 +716,7 @@ export function RunPage() {
         </div>
       </div>
       <Message error={error} info={info} />
+      {data.notice && <p role="status">{data.notice}</p>}
       {["active", "starting", "recruiting"].includes(run.status) &&
         !run.archived && (
           <div className="platform-control-bar">
@@ -1058,6 +1060,23 @@ export function RunPage() {
                 Edit the default options
               </button>
             )}
+            <div className="setup-quorum">
+              <label>
+                <input type="checkbox" checked={config.finalQuorumPercent != null}
+                  onChange={event => patch("finalQuorumPercent", event.target.checked ? "" : null)} />
+                Require a quorum for the final vote
+              </label>
+              {config.finalQuorumPercent != null && (
+                <label>Minimum turnout (%)
+                  <input type="number" min="1" max="100" step="1" required
+                    value={config.finalQuorumPercent}
+                    onChange={event => patch("finalQuorumPercent", event.target.value === "" ? "" : Number(event.target.value))} />
+                </label>
+              )}
+            </div>
+            {config.finalQuorumPercent != null && (
+              <p>If turnout is below this percentage at the deadline, the discussion ends without a decision. Vote totals are still recorded.</p>
+            )}
           </section>
           <div className="setup-save-row">
             <p>Review your setup, then save before inviting participants.</p>
@@ -1305,7 +1324,7 @@ export function RunPage() {
                 <Icon name="users" />
               </span>
               Participants{" "}
-              <span className="platform-count">{data.participants.length}</span>
+              <span className="platform-count">{eligibleCount} eligible</span>
             </h2>
             <span>
               {data.usage.calls} model calls · {data.usage.tokens} tokens
@@ -1316,22 +1335,41 @@ export function RunPage() {
               <li key={p.id}>
                 <span>{p.username}</span>
                 {p.prolific_pid && <small>PID: {p.prolific_pid}</small>}
-                <button
-                  className="secondary"
-                  disabled={busy}
-                  onClick={() =>
-                    execute(
-                      () =>
-                        platformRequest(
-                          `/platform/runs/${id}/participants/${p.id}/revoke`,
-                          { method: "POST" },
-                        ),
-                      "Participant sessions revoked",
-                    )
-                  }
-                >
-                  Revoke sessions
-                </button>
+                {p.excluded_at ? (
+                  <small>Excluded {new Date(p.excluded_at).toLocaleString()}</small>
+                ) : (
+                  <>
+                    {p.waiting_for && <small>{p.waiting_for}</small>}
+                    {data.phase === "gathering" && (
+                      <small>{p.interview_complete ? "Interview complete" : "Private interview pending"}</small>
+                    )}
+                    {!run.archived && !data.simulation && (!frozen || (data.phase === "gathering" && !p.interview_complete)) && (
+                      <button className="secondary" disabled={busy} onClick={() => {
+                        const warning = eligibleCount === 1 ? " This will end the run without a decision." : "";
+                        if (!window.confirm(`Exclude ${p.username} from this run? They cannot rejoin. Their submitted data will be preserved and the exclusion recorded.${warning}`)) return;
+                        execute(() => platformRequest(`/platform/runs/${id}/participants/${p.id}/exclude`, { method: "POST" }), "Participant excluded from this run");
+                      }}>
+                        Exclude from run
+                      </button>
+                    )}
+                    <button
+                      className="secondary"
+                      disabled={busy}
+                      onClick={() =>
+                        execute(
+                          () =>
+                            platformRequest(
+                              `/platform/runs/${id}/participants/${p.id}/revoke`,
+                              { method: "POST" },
+                            ),
+                          "Participant sessions revoked",
+                        )
+                      }
+                    >
+                      Revoke sessions
+                    </button>
+                  </>
+                )}
               </li>
             ))}
           </ul>
@@ -1341,7 +1379,7 @@ export function RunPage() {
           <div className="platform-actions">
             {!frozen && (
               <button
-                disabled={busy || !data.participants.length}
+                disabled={busy || !eligibleCount}
                 onClick={() =>
                   execute(async () => {
                     await save();
