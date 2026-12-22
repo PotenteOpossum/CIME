@@ -2,7 +2,7 @@ name: Test CIME platform
 on: [push, pull_request]
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     services:
       postgres:
         image: postgres:16
@@ -36,7 +36,21 @@ jobs:
       # Encryption required (default) and plain development mode.
       - run: npm test
       - run: npm --prefix backend run test:plaintext
-      - run: npm test
+      # Match the service major version. Newer restore tools can emit
+      # settings such as transaction_timeout that PostgreSQL 16 rejects.
+      - name: Select PostgreSQL 16 backup tools
+        run: |
+          bin=/usr/lib/postgresql/16/bin
+          if [[ ! -x "$bin/pg_dump" || ! -x "$bin/pg_restore" ]]; then
+            sudo apt-get update
+            sudo apt-get install -y postgresql-client-16
+          fi
+          echo "$bin" >> "$GITHUB_PATH"
+      - name: Run tests with PostgreSQL 16
+        run: |
+          pg_dump --version | grep -E 'PostgreSQL\) 16\.'
+          pg_restore --version | grep -E 'PostgreSQL\) 16\.'
+          npm test
         env:
           TEST_DATABASE_URL: postgres://postgres:test-password@localhost:5432/cime_test
       - run: npm run build
