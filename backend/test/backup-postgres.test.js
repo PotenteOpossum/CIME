@@ -59,7 +59,9 @@ test("PostgreSQL backup and restore into a second database", { skip: !url || !ha
   for (const name of [`cime_bsrc_${suffix}`, `cime_bdst_${suffix}`]) await admin.query(`CREATE DATABASE ${name}`);
   const source = databaseUrl(`cime_bsrc_${suffix}`);
   const target = databaseUrl(`cime_bdst_${suffix}`);
+  const targetClient = new pg.Client({ connectionString: target });
   t.after(async () => {
+    await targetClient.end();
     for (const name of [`cime_bsrc_${suffix}`, `cime_bdst_${suffix}`]) await admin.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
     await admin.end();
     await fs.rm(directory, { recursive: true, force: true });
@@ -73,13 +75,25 @@ test("PostgreSQL backup and restore into a second database", { skip: !url || !ha
   assert.equal(backup.manifest.storage, "postgres");
   assert.equal((await fs.readFile(backup.file)).includes(Buffer.from(NAME)), false);
 
+  await targetClient.connect();
+  const expectProtected = (folder) => assert.rejects(
+    restoreBackup(backup.file, [identity], { dataDir: path.join(directory, folder), databaseUrl: target }),
+    /already holds a CIME platform/,
+  );
+
+  // A legacy installation must still be protected.
+  await targetClient.query("CREATE TABLE public.runs (id text PRIMARY KEY)");
+  await expectProtected("legacy");
+  await targetClient.query("DROP TABLE public.runs");
+
   const restoredDir = path.join(directory, "restored");
   await restoreBackup(backup.file, [identity], { dataDir: restoredDir, databaseUrl: target });
   await assert.rejects(fs.access(path.join(restoredDir, "postgres.dump")), "the dump is not left behind");
   const restored = await run(process.execPath, ["--input-type=module", "-e", read], { env: { ...env, CIME_DATA_DIR: restoredDir, DATABASE_URL: target } });
   assert.equal(restored.stdout, NAME);
-  await assert.rejects(
-    restoreBackup(backup.file, [identity], { dataDir: path.join(directory, "again"), databaseUrl: target }),
-    /already holds a CIME platform/,
-  );
+  // A second restore would undo changes made since the first one.
+  await targetClient.query("UPDATE cime_platform.accounts SET verified = 0 WHERE id = 'pg-backup-owner'");
+  await expectProtected("again");
+  const { rows } = await targetClient.query("SELECT verified FROM cime_platform.accounts WHERE id = 'pg-backup-owner'");
+  assert.equal(rows[0].verified, 0);
 });

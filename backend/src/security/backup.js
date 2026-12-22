@@ -335,7 +335,11 @@ async function databaseHasPlatformTables(databaseUrl) {
   const client = new pg.Client({ connectionString: databaseUrl });
   await client.connect();
   try {
-    const { rows } = await client.query("SELECT to_regclass('public.runs') IS NOT NULL AS present");
+    // Protect both the current platform schema and older public-schema installs.
+    const { rows } = await client.query(`
+      SELECT to_regclass('cime_platform.runs') IS NOT NULL
+          OR to_regclass('public.runs') IS NOT NULL AS present
+    `);
     return rows[0].present;
   } finally {
     await client.end();
